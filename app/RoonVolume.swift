@@ -341,6 +341,39 @@ class FooterMenuButton: NSButton {
             ).fill()
         }
         drawRowContent()
+        fadeAtScrolledEdges()
+    }
+
+    // Inside the playlist list, erase this row's pixels with a gradient near a
+    // scrolled edge. Each row fades itself, so the menu's vibrancy still applies.
+    private func fadeAtScrolledEdges() {
+        guard let scrollView = enclosingScrollView as? PlaylistScrollView,
+              scrollView.showsTopFade || scrollView.showsBottomFade else { return }
+        let clipView = scrollView.contentView
+        let viewport = convert(clipView.bounds, from: clipView)
+        let fadeHeight = PlaylistScrollView.fadeHeight
+        // In local coordinates, the visual top edge is minY when flipped.
+        let topEdge = isFlipped ? viewport.minY : viewport.maxY
+        let bottomEdge = isFlipped ? viewport.maxY : viewport.minY
+        let inward: CGFloat = isFlipped ? 1 : -1
+        guard let gradient = NSGradient(starting: .black, ending: .clear) else { return }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current?.compositingOperation = .destinationOut
+        if scrollView.showsTopFade {
+            gradient.draw(
+                from: NSPoint(x: 0, y: topEdge),
+                to: NSPoint(x: 0, y: topEdge + inward * fadeHeight),
+                options: [.drawsBeforeStartingLocation]
+            )
+        }
+        if scrollView.showsBottomFade {
+            gradient.draw(
+                from: NSPoint(x: 0, y: bottomEdge),
+                to: NSPoint(x: 0, y: bottomEdge - inward * fadeHeight),
+                options: [.drawsBeforeStartingLocation]
+            )
+        }
+        NSGraphicsContext.restoreGraphicsState()
     }
 
     func drawRowContent() {
@@ -426,70 +459,32 @@ final class FlippedPlaylistView: NSView {
     override var isFlipped: Bool { true }
 }
 
-// Fades rows out at the scrolled edges with an alpha mask, so the menu's own
-// material shows through instead of a painted band.
+// Tracks which edges are scrolled. The rows draw the fade themselves; a layer
+// mask here would cut the rows off from the menu's vibrancy.
 final class PlaylistScrollView: NSScrollView {
+    static let fadeHeight: CGFloat = 14
     var onScrollOffsetChanged: ((CGFloat) -> Void)?
-    private let fadeHeight: CGFloat = 14
-    private let fadeMask = CALayer()
-    private let fadeGradient = CAGradientLayer()
-    private let scrollerMask = CALayer()
-    private var showsTopFade = false
-    private var showsBottomFade = false
+    private(set) var showsTopFade = false
+    private(set) var showsBottomFade = false
 
     override func reflectScrolledClipView(_ clipView: NSClipView) {
         super.reflectScrolledClipView(clipView)
         updateFadeVisibility()
     }
 
-    override func layout() {
-        super.layout()
-        updateFadeMask()
-    }
-
     func updateFadeVisibility() {
         let offset = contentView.bounds.origin.y
         let maxOffset = max(0, (documentView?.bounds.height ?? 0) - contentView.bounds.height)
-        let top = offset > 0.5
-        let bottom = offset < maxOffset - 0.5
-        if top != showsTopFade || bottom != showsBottomFade || layer?.mask == nil {
-            showsTopFade = top
-            showsBottomFade = bottom
-            updateFadeMask()
-        }
+        showsTopFade = offset > 0.5
+        showsBottomFade = offset < maxOffset - 0.5
+        // Rows move without redrawing, so redraw them for their new edge fade.
+        if let documentView { Self.setNeedsDisplayRecursively(documentView) }
         onScrollOffsetChanged?(offset)
     }
 
-    private func updateFadeMask() {
-        wantsLayer = true
-        guard let layer else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        if layer.mask !== fadeMask {
-            scrollerMask.backgroundColor = NSColor.black.cgColor
-            fadeMask.addSublayer(fadeGradient)
-            fadeMask.addSublayer(scrollerMask)
-            layer.mask = fadeMask
-        }
-        // Keep the overlay scroller fully visible.
-        let scrollerWidth: CGFloat = hasVerticalScroller ? 14 : 0
-        let contentWidth = max(0, bounds.width - scrollerWidth)
-        fadeMask.frame = bounds
-        fadeGradient.frame = CGRect(x: 0, y: 0, width: contentWidth, height: bounds.height)
-        scrollerMask.frame = CGRect(x: contentWidth, y: 0, width: scrollerWidth, height: bounds.height)
-
-        let opaque = NSColor.black.cgColor
-        let clear = NSColor.clear.cgColor
-        let fraction = NSNumber(value: Double(min(0.5, fadeHeight / max(bounds.height, 1))))
-        // Gradient runs from the layer's minimum y to its maximum y.
-        let (startEdge, endEdge) = layer.isGeometryFlipped
-            ? (showsTopFade, showsBottomFade)
-            : (showsBottomFade, showsTopFade)
-        fadeGradient.startPoint = CGPoint(x: 0.5, y: 0)
-        fadeGradient.endPoint = CGPoint(x: 0.5, y: 1)
-        fadeGradient.colors = [startEdge ? clear : opaque, opaque, opaque, endEdge ? clear : opaque]
-        fadeGradient.locations = [0, fraction, NSNumber(value: 1 - fraction.doubleValue), 1]
-        CATransaction.commit()
+    private static func setNeedsDisplayRecursively(_ view: NSView) {
+        view.needsDisplay = true
+        view.subviews.forEach(setNeedsDisplayRecursively)
     }
 }
 
@@ -1166,7 +1161,10 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
             }
             canEdit = true
 
-            if !snapshot.paired {
+            if !snapshot.paired, snapshot.setupNeeded["roonNotFound"] == true {
+                connection = "Can't find Roon"
+                connectionDetail = "Check that Roon Server is running on this network. Then turn on Volume for Roon in System Settings → Privacy & Security → Local Network, and quit and reopen the app."
+            } else if !snapshot.paired {
                 connection = "Waiting for Roon"
                 connectionDetail = "Check that Roon Server is running. In Roon, go to Settings → Extensions and enable Volume for Roon."
             } else if zones.isEmpty {
@@ -1458,6 +1456,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             }
             return "Controlling \(zoneName)"
         }
+        if !status.paired, status.setupNeeded["roonNotFound"] == true { return "Can't find Roon. Open Settings for help" }
         if !status.paired { return "Authorize in Roon Extensions" }
         if status.setupNeeded["zoneSelection"] == true { return "Choose a Roon zone" }
         if status.setupNeeded["zoneMissing"] == true { return "Selected zone not found" }

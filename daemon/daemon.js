@@ -9,6 +9,7 @@ const RoonApi = require('node-roon-api');
 const RoonApiTransport = require('node-roon-api-transport');
 const RoonApiImage = require('node-roon-api-image');
 const RoonApiBrowse = require('node-roon-api-browse');
+const { connectedCoreCount, roonNotFound } = require('./lib/discovery');
 const { isAuthorizedRequest } = require('./lib/local-api');
 const { numberOrNull, relativeVolumeChange } = require('./lib/volume');
 const { transferredZoneKeys, zoneKey } = require('./lib/zone-transfers');
@@ -46,6 +47,7 @@ let imageService = null;
 let browseService = null;
 let coreName = null;
 let paired = false;
+let unpairedSince = Date.now();
 let activePairCount = 0;
 let availableZones = new Map();
 let lastNowPlayingByZone = new Map(Object.entries(readJson(NOW_PLAYING_CACHE_PATH, {})));
@@ -343,6 +345,7 @@ function setupNeeded() {
   return {
     daemon: false,
     roonAuthorization: !paired,
+    roonNotFound: roonNotFound({ paired, connectedCores: connectedCoreCount(roon), unpairedSince }),
     zoneSelection: !(settings.selectedZoneId || settings.selectedOutputId || settings.selectedZoneName),
     zoneMissing: paired && !!(settings.selectedZoneId || settings.selectedOutputId || settings.selectedZoneName) && !fallback,
   };
@@ -400,6 +403,7 @@ const roon = new RoonApi({
   core_paired: function (core) {
     activePairCount += 1;
     paired = true;
+    unpairedSince = null;
     coreName = core.display_name;
     console.log('[roon] paired with core:', core.display_name);
     transport = core.services.RoonApiTransport;
@@ -429,6 +433,7 @@ const roon = new RoonApi({
     activePairCount = Math.max(0, activePairCount - 1);
     if (activePairCount === 0) {
       paired = false;
+      unpairedSince = Date.now();
       transport = null;
       imageService = null;
       browseService = null;

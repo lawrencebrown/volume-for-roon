@@ -14,6 +14,8 @@ The disk image supports Apple silicon and Intel Macs with macOS 13.5 or later. I
 4. Click **R** in the Mac menu bar. Open **Settings**, select a fallback zone and save.
 5. Select **Open at login** if you want the app to start when you sign in.
 
+If the menu says it can't find Roon, check that Roon Server is running on the same network. Then open **System Settings → Privacy & Security → Local Network**, turn on **Volume for Roon**, and quit and reopen the app. macOS applies this setting only when the app starts.
+
 If you previously ran `install.sh`, follow the [migration steps](PROJECT_NOTES.md#move-from-a-source-installation) first.
 
 ## Use the menu
