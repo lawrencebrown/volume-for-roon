@@ -1,0 +1,21 @@
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm --prefix daemon ci --ignore-scripts
+      - run: bash check.sh
+      - run: xcodebuild -project RoonVolume.xcodeproj -scheme RoonVolume -destination platform=macOS CODE_SIGNING_ALLOWED=NO test

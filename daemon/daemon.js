@@ -1,0 +1,902 @@
+#!/usr/bin/env node
+
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const RoonApi = require('node-roon-api');
+const RoonApiTransport = require('node-roon-api-transport');
+const RoonApiImage = require('node-roon-api-image');
+const RoonApiBrowse = require('node-roon-api-browse');
+const { isAuthorizedRequest } = require('./lib/local-api');
+const { numberOrNull, relativeVolumeChange } = require('./lib/volume');
+const { transferredZoneKeys, zoneKey } = require('./lib/zone-transfers');
+
+const VERSION = require('./package.json').version;
+
+// The app holds the write end of this pipe. EOF also covers an unexpected app exit.
+if (process.argv.includes('--app-managed')) {
+  process.stdin.once('end', () => process.exit(0));
+  process.stdin.resume();
+}
+const HTTP_PORT = 7878;
+const NOW_PLAYING_CACHE_LIMIT = 100;
+const APP_SUPPORT_DIR = path.join(os.homedir(), 'Library', 'Application Support', 'RoonVolume');
+const SETTINGS_PATH = path.join(APP_SUPPORT_DIR, 'settings.json');
+const ROON_STATE_PATH = path.join(APP_SUPPORT_DIR, 'roonstate.json');
+const NOW_PLAYING_CACHE_PATH = path.join(APP_SUPPORT_DIR, 'now-playing.json');
+const API_TOKEN_PATH = path.join(APP_SUPPORT_DIR, 'api-token');
+const LEGACY_CONFIG_PATH = path.join(__dirname, 'config.json');
+const LOG_PATH = path.join(os.homedir(), 'Library', 'Logs', 'roon-volume.log');
+const DEBUG_LOGS = process.env.ROON_VOLUME_DEBUG === '1';
+
+const DEFAULT_SETTINGS = {
+  selectedZoneId: null,
+  selectedOutputId: null,
+  selectedZoneName: null,
+  zoneMatchMode: 'exact',
+  volumeStep: 5,
+  openAtLogin: false,
+};
+
+let settings = loadSettings();
+let transport = null;
+let imageService = null;
+let browseService = null;
+let coreName = null;
+let paired = false;
+let activePairCount = 0;
+let availableZones = new Map();
+let lastNowPlayingByZone = new Map(Object.entries(readJson(NOW_PLAYING_CACHE_PATH, {})));
+let inactiveSinceByZone = new Map();
+let targetOutput = null;
+let targetZone = null;
+let targetVolume = null;
+let targetMuted = false;
+let targetZoneName = null;
+let targetZoneState = 'stopped';
+let targetNowPlaying = null;
+let targetSource = 'saved';
+let lastStartedZoneKey = null;
+let transferredFromZoneKeys = new Set();
+
+ensureAppSupport();
+const apiToken = loadOrCreateApiToken();
+migrateLegacyRoonState();
+
+debugLog(`[daemon] Volume for Roon ${VERSION}`);
+debugLog(`[daemon] app support: ${APP_SUPPORT_DIR}`);
+debugLog(`[daemon] settings: ${SETTINGS_PATH}`);
+debugLog(`[daemon] roon state: ${ROON_STATE_PATH}`);
+debugLog(`[daemon] now-playing cache: ${NOW_PLAYING_CACHE_PATH}`);
+
+function debugLog(message) {
+  if (DEBUG_LOGS) {
+    console.log(message);
+  }
+}
+
+function ensureAppSupport() {
+  fs.mkdirSync(APP_SUPPORT_DIR, { recursive: true, mode: 0o700 });
+}
+
+function readJson(filePath, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (_) {
+    return fallback;
+  }
+}
+
+function writeJson(filePath, value) {
+  ensureAppSupport();
+  const temporaryPath = `${filePath}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(temporaryPath, filePath);
+  } catch (err) {
+    try {
+      fs.rmSync(temporaryPath, { force: true });
+    } catch (cleanupError) {
+      console.error('[daemon] could not remove temporary file:', cleanupError.message);
+    }
+    throw err;
+  }
+}
+
+function saveBackgroundState(filePath, value) {
+  try {
+    writeJson(filePath, value);
+  } catch (err) {
+    console.error(`[daemon] could not save ${path.basename(filePath)}:`, err.message);
+  }
+}
+
+function loadOrCreateApiToken() {
+  try {
+    const existing = fs.readFileSync(API_TOKEN_PATH, 'utf8').trim();
+    if (existing) {
+      fs.chmodSync(API_TOKEN_PATH, 0o600);
+      return existing;
+    }
+  } catch (_) {
+    // Create the token below.
+  }
+
+  const token = crypto.randomBytes(32).toString('hex');
+  fs.writeFileSync(API_TOKEN_PATH, `${token}\n`, { mode: 0o600 });
+  return token;
+}
+
+function loadSettings() {
+  const loaded = readJson(SETTINGS_PATH, null);
+  const normalized = normalizeSettings(loaded || {});
+  if (!loaded || JSON.stringify(loaded) !== JSON.stringify(normalized)) {
+    writeJson(SETTINGS_PATH, normalized);
+  }
+  return normalized;
+}
+
+function normalizeSettings(value) {
+  return {
+    selectedZoneId: typeof value.selectedZoneId === 'string' ? value.selectedZoneId : null,
+    selectedOutputId: typeof value.selectedOutputId === 'string' ? value.selectedOutputId : null,
+    selectedZoneName: typeof value.selectedZoneName === 'string' ? value.selectedZoneName : null,
+    zoneMatchMode: value.zoneMatchMode === 'contains' ? 'contains' : 'exact',
+    volumeStep: Math.max(1, Math.min(25, Number(value.volumeStep) || DEFAULT_SETTINGS.volumeStep)),
+    openAtLogin: !!value.openAtLogin,
+  };
+}
+
+function migrateLegacyRoonState() {
+  if (fs.existsSync(ROON_STATE_PATH)) return;
+  const legacy = readJson(LEGACY_CONFIG_PATH, null);
+  if (legacy && legacy.roonstate) {
+    writeJson(ROON_STATE_PATH, legacy.roonstate);
+    console.log(`[daemon] migrated Roon pairing state from ${LEGACY_CONFIG_PATH}`);
+  }
+}
+
+function saveSettings(nextSettings) {
+  const normalized = normalizeSettings({ ...settings, ...nextSettings });
+  writeJson(SETTINGS_PATH, normalized);
+  settings = normalized;
+  refreshTargetZone();
+  return safeSettings();
+}
+
+function safeSettings() {
+  return {
+    selectedZoneId: settings.selectedZoneId,
+    selectedOutputId: settings.selectedOutputId,
+    selectedZoneName: settings.selectedZoneName,
+    zoneMatchMode: settings.zoneMatchMode,
+    volumeStep: settings.volumeStep,
+    openAtLogin: !!settings.openAtLogin,
+    settingsPath: SETTINGS_PATH,
+  };
+}
+
+function zoneSummary(zone) {
+  const output = preferredOutput(zone);
+  const volume = output?.volume || null;
+  const nowPlaying = normalizedNowPlaying(zone.now_playing) || lastNowPlayingByZone.get(zoneKey(zone)) || null;
+  const key = zoneKey(zone);
+  const inactiveSince = inactiveSinceByZone.get(key) || null;
+  return {
+    zone_id: zone.zone_id || null,
+    display_name: zone.display_name || '',
+    output_id: output ? output.output_id || null : null,
+    output_name: output ? output.display_name || '' : '',
+    state: zone.state || 'stopped',
+    has_volume: !!volume,
+    volume: numberOrNull(volume?.value),
+    volume_type: volume?.type || null,
+    volume_min: numberOrNull(volume?.min),
+    volume_max: numberOrNull(volume?.max),
+    volume_step: numberOrNull(volume?.step),
+    is_muted: !!volume?.is_muted,
+    track: nowPlaying?.track || '',
+    artist: nowPlaying?.artist || '',
+    image_key: nowPlaying?.image_key || null,
+    is_default: zoneMatchesSettings(zone),
+    inactive_seconds: inactiveSince ? Math.max(0, Math.floor((Date.now() - inactiveSince) / 1000)) : 0,
+  };
+}
+
+function normalizedNowPlaying(nowPlaying) {
+  if (!nowPlaying) return null;
+  const value = {
+    track: nowPlaying.three_line?.line1 || nowPlaying.two_line?.line1 || '',
+    artist: nowPlaying.three_line?.line2 || nowPlaying.two_line?.line2 || '',
+    image_key: nowPlaying.image_key || null,
+  };
+  return value.track || value.artist || value.image_key ? value : null;
+}
+
+function rememberNowPlaying(zone) {
+  const key = zoneKey(zone);
+  const nowPlaying = normalizedNowPlaying(zone.now_playing);
+  if (!key || !nowPlaying) return;
+  const previous = lastNowPlayingByZone.get(key);
+  if (previous
+      && previous.track === nowPlaying.track
+      && previous.artist === nowPlaying.artist
+      && previous.image_key === nowPlaying.image_key) return;
+  lastNowPlayingByZone.set(key, nowPlaying);
+  while (lastNowPlayingByZone.size > NOW_PLAYING_CACHE_LIMIT) {
+    lastNowPlayingByZone.delete(lastNowPlayingByZone.keys().next().value);
+  }
+  saveBackgroundState(NOW_PLAYING_CACHE_PATH, Object.fromEntries(lastNowPlayingByZone));
+}
+
+function upsertZones(zones, trackPlaybackStart = true) {
+  zones.forEach(zone => {
+    const key = zoneKey(zone);
+    if (!key) return;
+    rememberNowPlaying(zone);
+    const previous = availableZones.get(key);
+    if (zone.state === 'playing') {
+      inactiveSinceByZone.delete(key);
+      transferredFromZoneKeys.delete(key);
+    } else if (!inactiveSinceByZone.has(key)) {
+      inactiveSinceByZone.set(key, Date.now());
+    }
+    availableZones.set(key, zone);
+    if (trackPlaybackStart && zone.state === 'playing' && previous?.state !== 'playing') {
+      lastStartedZoneKey = key;
+    }
+  });
+  refreshTargetZone();
+}
+
+function removeZones(zones) {
+  zones.forEach(zone => {
+    const key = zoneKey(zone);
+    if (key) availableZones.delete(key);
+    if (key) inactiveSinceByZone.delete(key);
+    if (key && key === lastStartedZoneKey) lastStartedZoneKey = null;
+  });
+  refreshTargetZone();
+}
+
+function zoneMatchesSettings(zone) {
+  const output = preferredOutput(zone);
+  const zoneId = zone.zone_id || null;
+  const outputId = output ? output.output_id || null : null;
+  const displayName = zone.display_name || '';
+  const selectedName = settings.selectedZoneName || '';
+
+  if (settings.selectedZoneId && zoneId === settings.selectedZoneId) return true;
+  if (settings.selectedOutputId && outputId === settings.selectedOutputId) return true;
+  if (!selectedName) return false;
+  return settings.zoneMatchMode === 'contains'
+    ? displayName.toLowerCase().includes(selectedName.toLowerCase())
+    : displayName.toLowerCase() === selectedName.toLowerCase();
+}
+
+function preferredOutput(zone) {
+  const outputs = zone.outputs || [];
+  return outputs.find(output => output.volume) || outputs[0] || null;
+}
+
+function savedZone(zones = [...availableZones.values()]) {
+  return zones.find(zoneMatchesSettings) || null;
+}
+
+function playingZones(zones = [...availableZones.values()]) {
+  return zones.filter(zone => zone.state === 'playing');
+}
+
+function initializeLastStartedZone() {
+  const activeZones = playingZones();
+  const fallback = savedZone(activeZones);
+  lastStartedZoneKey = zoneKey(fallback || activeZones[0] || {}) || null;
+}
+
+function refreshTargetZone() {
+  const zones = [...availableZones.values()];
+  const activeZones = playingZones(zones);
+  const recentActiveZone = activeZones.find(zone => zoneKey(zone) === lastStartedZoneKey);
+  const fallback = savedZone(zones);
+  const zone = recentActiveZone || savedZone(activeZones) || activeZones[0] || fallback;
+  targetSource = activeZones.includes(zone) ? 'playing' : 'saved';
+
+  if (!zone) {
+    targetOutput = null;
+    targetZone = null;
+    targetVolume = null;
+    targetMuted = false;
+    targetZoneName = null;
+    targetZoneState = 'stopped';
+    targetNowPlaying = null;
+    return;
+  }
+
+  const output = preferredOutput(zone);
+  targetZone = zone;
+  targetZoneName = zone.display_name || '';
+  targetZoneState = zone.state || 'stopped';
+  targetOutput = output || null;
+
+  if (output && output.volume) {
+    targetVolume = output.volume.value;
+    targetMuted = output.volume.is_muted;
+  } else {
+    targetVolume = null;
+    targetMuted = false;
+  }
+
+  targetNowPlaying = normalizedNowPlaying(zone.now_playing) || lastNowPlayingByZone.get(zoneKey(zone)) || null;
+
+}
+
+function availableZoneSummaries() {
+  return [...availableZones.values()]
+    .map(zoneSummary)
+    .sort((a, b) => a.display_name.localeCompare(b.display_name));
+}
+
+function setupNeeded() {
+  const fallback = savedZone();
+  return {
+    daemon: false,
+    roonAuthorization: !paired,
+    zoneSelection: !(settings.selectedZoneId || settings.selectedOutputId || settings.selectedZoneName),
+    zoneMissing: paired && !!(settings.selectedZoneId || settings.selectedOutputId || settings.selectedZoneName) && !fallback,
+  };
+}
+
+function statusPayload() {
+  const needed = setupNeeded();
+  const activeZones = playingZones();
+  return {
+    version: VERSION,
+    ok: paired && !!targetZone && !!targetOutput,
+    paired,
+    roon_connected: !!transport,
+    core_name: coreName,
+    selected_zone: {
+      zone_id: targetZone ? targetZone.zone_id || null : null,
+      output_id: targetOutput ? targetOutput.output_id || null : null,
+      display_name: targetZoneName,
+      found: !!targetZone,
+      volume: targetVolume,
+      volume_type: targetOutput?.volume?.type || null,
+      volume_min: numberOrNull(targetOutput?.volume?.min),
+      volume_max: numberOrNull(targetOutput?.volume?.max),
+      volume_step: numberOrNull(targetOutput?.volume?.step),
+      is_muted: targetMuted,
+      state: targetZoneState,
+      is_playing: targetZoneState === 'playing',
+      track: targetNowPlaying?.track || '',
+      artist: targetNowPlaying?.artist || '',
+      image_key: targetNowPlaying?.image_key || null,
+    },
+    target_source: targetSource,
+    playing_zone_count: activeZones.length,
+    additional_playing_zone_count: Math.max(0, activeZones.length - 1),
+    playing_zones: activeZones.map(zoneSummary).sort((a, b) => a.display_name.localeCompare(b.display_name)),
+    transferred_from_zone_ids: [...transferredFromZoneKeys],
+    settings: safeSettings(),
+    available_zones: availableZoneSummaries(),
+    setup_needed: needed,
+    needs_setup: Object.values(needed).some(Boolean),
+  };
+}
+
+const roon = new RoonApi({
+  // Historical ID. Roon keys existing pairings to it, so do not rename it.
+  extension_id: 'com.lawrencebrown.kef-volume',
+  display_name: 'Volume for Roon',
+  display_version: VERSION,
+  publisher: 'Lawrence Brown',
+  email: '',
+  log_level: 'none',
+  get_persisted_state: () => readJson(ROON_STATE_PATH, {}),
+  set_persisted_state: state => saveBackgroundState(ROON_STATE_PATH, state || {}),
+
+  core_paired: function (core) {
+    activePairCount += 1;
+    paired = true;
+    coreName = core.display_name;
+    console.log('[roon] paired with core:', core.display_name);
+    transport = core.services.RoonApiTransport;
+    imageService = core.services.RoonApiImage;
+    browseService = core.services.RoonApiBrowse;
+
+    transport.subscribe_zones(function (cmd, data) {
+      if (cmd === 'Subscribed') {
+        upsertZones(data.zones || [], false);
+        initializeLastStartedZone();
+        refreshTargetZone();
+      }
+      if (cmd === 'Changed') {
+        const changedZones = data.zones_changed || [];
+        const addedZones = data.zones_added || [];
+        const removedZones = data.zones_removed || [];
+        const transferredKeys = transferredZoneKeys(availableZones, changedZones, addedZones, removedZones);
+        upsertZones([...changedZones, ...addedZones]);
+        removeZones(removedZones);
+        transferredKeys.forEach(key => transferredFromZoneKeys.add(key));
+      }
+    });
+  },
+
+  core_unpaired: function (core) {
+    console.log('[roon] unpaired from core:', core.display_name);
+    activePairCount = Math.max(0, activePairCount - 1);
+    if (activePairCount === 0) {
+      paired = false;
+      transport = null;
+      imageService = null;
+      browseService = null;
+      coreName = null;
+      availableZones = new Map();
+      transferredFromZoneKeys = new Set();
+      refreshTargetZone();
+    }
+  },
+});
+
+roon.init_services({ required_services: [RoonApiTransport, RoonApiImage, RoonApiBrowse] });
+
+function changeVolume(delta, callback) {
+  if (!transport || !targetOutput) {
+    return callback({ error: 'Selected zone not found or Roon not connected' }, null);
+  }
+  const change = relativeVolumeChange(targetOutput.volume, delta, settings.volumeStep);
+  transport.change_volume(targetOutput, change.how, change.value, function (err) {
+    if (err) return callback({ error: String(err) }, null);
+    targetVolume = change.predicted;
+    callback(null, { volume: targetVolume, is_muted: targetMuted, zone: targetZoneName });
+  });
+}
+
+function toggleMute(callback) {
+  if (!transport || !targetOutput) {
+    return callback({ error: 'Selected zone not found or Roon not connected' }, null);
+  }
+  const how = targetMuted ? 'unmute' : 'mute';
+  transport.mute(targetOutput, how, function (err) {
+    if (err) return callback({ error: String(err) }, null);
+    targetMuted = !targetMuted;
+    callback(null, { volume: targetVolume, is_muted: targetMuted, zone: targetZoneName });
+  });
+}
+
+function findZone(identifier) {
+  return [...availableZones.values()].find(zone => {
+    if (zone.zone_id === identifier) return true;
+    return (zone.outputs || []).some(output => output.output_id === identifier);
+  }) || null;
+}
+
+function controlZone(identifier, action, callback) {
+  const zone = findZone(identifier);
+  const output = zone ? preferredOutput(zone) : null;
+  if (!transport || !zone || !output) {
+    return callback({ error: 'Zone not found or Roon not connected' }, null);
+  }
+
+  if (action === 'playpause') {
+    return transport.control(zone, 'playpause', err => {
+      if (err) return callback({ error: String(err) }, null);
+      callback(null, { zone: zone.display_name || '', state: zone.state || 'stopped' });
+    });
+  }
+
+  if (action === 'mute') {
+    const isMuted = !!output.volume?.is_muted;
+    return transport.mute(output, isMuted ? 'unmute' : 'mute', err => {
+      if (err) return callback({ error: String(err) }, null);
+      callback(null, { zone: zone.display_name || '', volume: output.volume?.value ?? null, is_muted: !isMuted });
+    });
+  }
+
+  const change = relativeVolumeChange(output.volume, action === 'up' ? 1 : -1, settings.volumeStep);
+  return transport.change_volume(output, change.how, change.value, err => {
+    if (err) return callback({ error: String(err) }, null);
+    callback(null, { zone: zone.display_name || '', volume: change.predicted, is_muted: !!output.volume?.is_muted });
+  });
+}
+
+function sendZoneArtwork(res, identifier, expectedImageKey = null) {
+  const zone = findZone(identifier);
+  const imageKey = zone
+    ? (zone.now_playing?.image_key || lastNowPlayingByZone.get(zoneKey(zone))?.image_key)
+    : null;
+  if (!imageService || !imageKey) {
+    return respond(res, 404, { error: 'No art available' });
+  }
+  if (expectedImageKey && expectedImageKey !== imageKey) {
+    return respond(res, 409, { error: 'Artwork changed' });
+  }
+  imageService.get_image(
+    imageKey,
+    { scale: 'fit', width: 144, height: 144, format: 'image/jpeg' },
+    function (err, contentType, body) {
+      if (err || !body) return respond(res, 503, { error: 'Failed to fetch art' });
+      res.writeHead(200, {
+        'Content-Type': contentType || 'image/jpeg',
+        'Content-Length': body.length,
+        'Cache-Control': 'no-store',
+        'X-Roon-Image-Key': imageKey,
+      });
+      res.end(body);
+    }
+  );
+}
+
+function browseLevel(opts) {
+  return new Promise((resolve, reject) => {
+    if (!browseService) return reject(new Error('Roon browse service not connected'));
+    browseService.browse(opts, (err, body) => {
+      if (err) return reject(new Error(`Roon browse error: ${err}`));
+      resolve(body || {});
+    });
+  });
+}
+
+function loadBrowsePage(hierarchy, offset, count, level) {
+  return new Promise((resolve, reject) => {
+    if (!browseService) return reject(new Error('Roon browse service not connected'));
+    const opts = { hierarchy, offset, count };
+    if (level !== undefined) opts.level = level;
+    browseService.load(opts, (err, body) => {
+      if (err) return reject(new Error(`Roon load error: ${err}`));
+      resolve(body || {});
+    });
+  });
+}
+
+async function loadBrowseItems(hierarchy, level) {
+  const first = await loadBrowsePage(hierarchy, 0, 100, level);
+  const items = [...(first.items || [])];
+  const total = first.list?.count ?? items.length;
+  for (let offset = items.length; offset < total; offset += 100) {
+    const page = await loadBrowsePage(hierarchy, offset, 100, level);
+    items.push(...(page.items || []));
+  }
+  return items.filter(item => item && item.title && item.item_key);
+}
+
+async function findPlaylist(name, zoneOrOutputId = targetOutput?.output_id || targetZone?.zone_id) {
+  if (!zoneOrOutputId) throw new Error('Selected zone not found or Roon not connected');
+  await browseLevel({ hierarchy: 'playlists', pop_all: true, zone_or_output_id: zoneOrOutputId });
+  const playlists = await loadBrowseItems('playlists');
+  const playlist = playlists.find(item => item.title.toLowerCase() === name.toLowerCase());
+  return { playlist, playlists };
+}
+
+function pickPlayAction(items) {
+  return (
+    items.find(item => /^play playlist$/i.test(item.title)) ||
+    items.find(item => /^play now$/i.test(item.title)) ||
+    items.find(item => /^play$/i.test(item.title)) ||
+    items.find(item => /play/i.test(item.title) && (item.hint === 'action' || item.hint === 'action_list')) ||
+    items.find(item => item.hint === 'action')
+  );
+}
+
+async function invokeBrowseAction(item, zoneOrOutputId, hierarchy = 'playlists') {
+  const selected = await browseLevel({
+    hierarchy,
+    item_key: item.item_key,
+    zone_or_output_id: zoneOrOutputId,
+  });
+
+  if (selected.action !== 'list') return { selected, action: item };
+
+  const nestedActions = await loadBrowseItems(hierarchy, selected.list?.level);
+  const nestedAction = pickPlayAction(nestedActions);
+  if (!nestedAction) {
+    const error = new Error(`No play action found inside "${item.title}"`);
+    error.actions = nestedActions.map(action => action.title);
+    throw error;
+  }
+
+  const nestedSelected = await browseLevel({
+    hierarchy,
+    item_key: nestedAction.item_key,
+    zone_or_output_id: zoneOrOutputId,
+  });
+  return { selected: nestedSelected, action: nestedAction };
+}
+
+async function playlistActions(name, zoneOrOutputId = targetOutput?.output_id || targetZone?.zone_id) {
+  const { playlist, playlists } = await findPlaylist(name, zoneOrOutputId);
+  if (!playlist) {
+    const preview = playlists.slice(0, 20).map(item => item.title);
+    const error = new Error(`Playlist "${name}" not found`);
+    error.preview = preview;
+    throw error;
+  }
+
+  const selected = await browseLevel({
+    hierarchy: 'playlists',
+    item_key: playlist.item_key,
+    zone_or_output_id: zoneOrOutputId,
+  });
+  const actions = selected.action === 'list' ? await loadBrowseItems('playlists', selected.list?.level) : [];
+  return { playlist, selected, actions };
+}
+
+async function playPlaylist(name, { zoneIdentifier = null } = {}) {
+  const playbackZone = zoneIdentifier ? findZone(zoneIdentifier) : targetZone;
+  const playbackOutput = playbackZone ? preferredOutput(playbackZone) : targetOutput;
+  const zoneOrOutputId = playbackOutput?.output_id || playbackZone?.zone_id;
+  if (!zoneOrOutputId) throw new Error('Selected zone not found or Roon not connected');
+  const playbackZoneName = playbackZone?.display_name || targetZoneName;
+  const { playlist, selected, actions } = await playlistActions(name, zoneOrOutputId);
+  const action = pickPlayAction(actions);
+  if (!action) {
+    if (selected.action === 'message' && !selected.is_error) {
+      return { playlist: playlist.title, action: selected.action, message: selected.message || '', zone: playbackZoneName };
+    }
+    throw new Error(`No play action found for playlist "${playlist.title}"`);
+  }
+
+  const { selected: played, action: playedAction } = await invokeBrowseAction(action, zoneOrOutputId);
+  return { playlist: playlist.title, action: playedAction.title, result: played.action, message: played.message || '', zone: playbackZoneName };
+}
+
+async function playRandomAlbum({ zoneIdentifier = null } = {}) {
+  const playbackZone = zoneIdentifier ? findZone(zoneIdentifier) : targetZone;
+  const playbackOutput = playbackZone ? preferredOutput(playbackZone) : targetOutput;
+  const zoneOrOutputId = playbackOutput?.output_id || playbackZone?.zone_id;
+  if (!zoneOrOutputId) throw new Error('Selected zone not found or Roon not connected');
+
+  const root = await browseLevel({ hierarchy: 'albums', pop_all: true, zone_or_output_id: zoneOrOutputId });
+  const firstPage = await loadBrowsePage('albums', 0, 1);
+  const albumCount = root.list?.count ?? firstPage.list?.count ?? 0;
+  if (!albumCount) throw new Error('No albums found in the Roon library');
+
+  let album = null;
+  for (let attempt = 0; attempt < 12 && !album; attempt += 1) {
+    const offset = Math.floor(Math.random() * albumCount);
+    const page = await loadBrowsePage('albums', offset, 1);
+    album = (page.items || []).find(item => item?.item_key && item?.title && item.hint !== 'header') || null;
+  }
+  if (!album) throw new Error('Could not select an album from the Roon library');
+  const selected = await browseLevel({
+    hierarchy: 'albums',
+    item_key: album.item_key,
+    zone_or_output_id: zoneOrOutputId,
+  });
+  const actions = selected.action === 'list'
+    ? await loadBrowseItems('albums', selected.list?.level)
+    : [];
+  const action = pickPlayAction(actions);
+  if (!action) {
+    if (selected.action === 'message' && !selected.is_error) {
+      return { album: album.title, action: selected.action, message: selected.message || '', zone: playbackZone?.display_name || targetZoneName };
+    }
+    throw new Error(`No play action found for album "${album.title}"`);
+  }
+
+  const { selected: played, action: playedAction } = await invokeBrowseAction(action, zoneOrOutputId, 'albums');
+  return {
+    album: album.title,
+    action: playedAction.title,
+    result: played.action,
+    message: played.message || '',
+    zone: playbackZone?.display_name || targetZoneName,
+  };
+}
+
+function respond(res, statusCode, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(body);
+}
+
+function readBody(req, callback) {
+  let body = '';
+  req.on('data', chunk => {
+    body += chunk;
+    if (body.length > 1024 * 1024) req.destroy();
+  });
+  req.on('end', () => {
+    try {
+      callback(null, body ? JSON.parse(body) : {});
+    } catch (err) {
+      callback(err);
+    }
+  });
+}
+
+const server = http.createServer((req, res) => {
+  const url = req.url.split('?')[0];
+
+  if (!isAuthorizedRequest(req, apiToken)) {
+    return respond(res, 401, { error: 'Unauthorized' });
+  }
+
+  if (req.method === 'GET' && url === '/health') {
+    return respond(res, 200, {
+      ok: true,
+      version: VERSION,
+      uptime_seconds: Math.round(process.uptime()),
+      settings_path: SETTINGS_PATH,
+      roon_state_path: ROON_STATE_PATH,
+      log_path: LOG_PATH,
+    });
+  }
+
+  if (req.method === 'GET' && url === '/status') return respond(res, 200, statusPayload());
+  if (req.method === 'GET' && url === '/zones') return respond(res, 200, { zones: availableZoneSummaries() });
+  if (req.method === 'GET' && url === '/settings') return respond(res, 200, safeSettings());
+
+  if (req.method === 'GET' && url === '/playlists') {
+    return findPlaylist('').then(({ playlists }) => {
+      respond(res, 200, { playlists: playlists.map(item => ({ title: item.title, hint: item.hint || null })) });
+    }).catch(err => respond(res, 503, { error: err.message }));
+  }
+
+  const playlistInspectMatch = url.match(/^\/playlist-actions\/(.+)$/);
+  if (req.method === 'GET' && playlistInspectMatch) {
+    const name = decodeURIComponent(playlistInspectMatch[1]);
+    return playlistActions(name).then(result => {
+      respond(res, 200, {
+        playlist: result.playlist.title,
+        selected_action: result.selected.action,
+        list: result.selected.list ? {
+          title: result.selected.list.title,
+          count: result.selected.list.count,
+          level: result.selected.list.level,
+          hint: result.selected.list.hint || null,
+        } : null,
+        message: result.selected.message || '',
+        actions: result.actions.map(item => ({ title: item.title, hint: item.hint || null })),
+      });
+    }).catch(err => respond(res, err.preview ? 404 : 503, { error: err.message, preview: err.preview || undefined }));
+  }
+
+  const playlistPlayMatch = url.match(/^\/play-playlist\/(.+)$/);
+  if (req.method === 'POST' && playlistPlayMatch) {
+    const name = decodeURIComponent(playlistPlayMatch[1]);
+    const searchParams = new URL(req.url, 'http://localhost').searchParams;
+    const zoneIdentifier = searchParams.get('zone');
+    return playPlaylist(name, { zoneIdentifier }).then(result => {
+      respond(res, 200, result);
+    }).catch(err => respond(res, 503, { error: err.message }));
+  }
+
+  if (req.method === 'POST' && url === '/play-random-album') {
+    const zoneIdentifier = new URL(req.url, 'http://localhost').searchParams.get('zone');
+    return playRandomAlbum({ zoneIdentifier }).then(result => {
+      respond(res, 200, result);
+    }).catch(err => respond(res, 503, { error: err.message }));
+  }
+
+  if (req.method === 'POST' && url === '/settings') {
+    return readBody(req, (err, body) => {
+      if (err) return respond(res, 400, { error: 'Invalid JSON body' });
+      try {
+        return respond(res, 200, saveSettings(body));
+      } catch (err) {
+        console.error('[daemon] could not save settings:', err.message);
+        return respond(res, 500, { error: 'Could not save settings' });
+      }
+    });
+  }
+
+  if (req.method === 'POST' && url === '/transfer') {
+    return readBody(req, (err, body) => {
+      if (err || !body?.from || !body.to || body.from === body.to) {
+        return respond(res, 400, { error: 'Choose two different zones' });
+      }
+      const zones = [...availableZones.values()];
+      const from = zones.find(zone => zone.zone_id === body.from);
+      const to = zones.find(zone => zone.zone_id === body.to);
+      if (!paired || !transport || !from || !to) {
+        return respond(res, 409, { error: 'Zone unavailable' });
+      }
+      if (to.state === 'playing' && body.confirmed !== true) {
+        return respond(res, 200, { needsConfirmation: true });
+      }
+      return transport.transfer_zone(from, to, error => {
+        if (error) return respond(res, 503, { error: 'Transfer failed' });
+        respond(res, 200, { ok: true });
+      });
+    });
+  }
+
+  const zoneControlMatch = url.match(/^\/zone\/([^/]+)\/(playpause|down|mute|up)$/);
+  if (req.method === 'POST' && zoneControlMatch) {
+    const identifier = decodeURIComponent(zoneControlMatch[1]);
+    const action = zoneControlMatch[2];
+    return controlZone(identifier, action, (err, data) => respond(res, err ? 503 : 200, err || data));
+  }
+
+  if (req.method === 'POST' && url === '/playpause') {
+    if (!transport || !targetZone) return respond(res, 503, { error: 'Selected zone not found or Roon not connected' });
+    transport.control(targetZone, 'playpause', function (err) {
+      if (err) return respond(res, 503, { error: String(err) });
+      respond(res, 200, { state: targetZoneState, zone: targetZoneName });
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && url === '/mute') {
+    return toggleMute((err, data) => respond(res, err ? 503 : 200, err || data));
+  }
+  if (req.method === 'POST' && url === '/up') {
+    return changeVolume(+settings.volumeStep, (err, data) => respond(res, err ? 503 : 200, err || data));
+  }
+  if (req.method === 'POST' && url === '/down') {
+    return changeVolume(-settings.volumeStep, (err, data) => respond(res, err ? 503 : 200, err || data));
+  }
+
+  if (req.method !== 'GET') return respond(res, 405, { error: 'Method not allowed' });
+
+  const zoneArtMatch = url.match(/^\/zone-art\/([^/]+)$/);
+  if (zoneArtMatch) {
+    const expectedImageKey = new URL(req.url, 'http://localhost').searchParams.get('image_key');
+    return sendZoneArtwork(res, decodeURIComponent(zoneArtMatch[1]), expectedImageKey);
+  }
+
+  if (url === '/volume') {
+    if (targetVolume === null) {
+      return respond(res, targetZone && targetOutput ? 200 : 503, {
+        volume: null,
+        is_muted: targetMuted,
+        zone: targetZoneName,
+        warning: 'Volume not yet known',
+        connected: !!transport,
+        paired,
+        zone_found: !!targetZone,
+      });
+    }
+    return respond(res, 200, { volume: targetVolume, is_muted: targetMuted, zone: targetZoneName });
+  }
+
+  if (url === '/nowplaying') {
+    return respond(res, 200, {
+      is_playing: targetZoneState === 'playing',
+      zone: targetZoneName,
+      track: targetNowPlaying ? targetNowPlaying.track : '',
+      artist: targetNowPlaying ? targetNowPlaying.artist : '',
+      image_key: targetNowPlaying ? targetNowPlaying.image_key : null,
+    });
+  }
+
+  if (url === '/art') {
+    if (!imageService || !targetNowPlaying || !targetNowPlaying.image_key) {
+      return respond(res, 404, { error: 'No art available' });
+    }
+    imageService.get_image(
+      targetNowPlaying.image_key,
+      { scale: 'fit', width: 144, height: 144, format: 'image/jpeg' },
+      function (err, contentType, body) {
+        if (err || !body) return respond(res, 503, { error: 'Failed to fetch art' });
+        res.writeHead(200, {
+          'Content-Type': contentType || 'image/jpeg',
+          'Content-Length': body.length,
+        });
+        res.end(body);
+      }
+    );
+    return;
+  }
+
+  respond(res, 404, { error: 'Unknown endpoint' });
+});
+
+server.on('error', err => {
+  console.error(`[http] failed to listen on 127.0.0.1:${HTTP_PORT}: ${err.message}`);
+  process.exit(1);
+});
+
+server.listen(HTTP_PORT, '127.0.0.1', () => {
+  console.log(`[http] listening on http://127.0.0.1:${HTTP_PORT}`);
+  console.log('[roon] searching for Roon core...');
+  roon.start_discovery();
+});

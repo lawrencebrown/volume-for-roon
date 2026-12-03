@@ -1,0 +1,79 @@
+name: RoonVolume
+
+options:
+  bundleIdPrefix: com.lawrencebrown
+  deploymentTarget:
+    macOS: "13.5"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MACOSX_DEPLOYMENT_TARGET: "13.5"
+
+targets:
+  RoonVolume:
+    type: application
+    platform: macOS
+    sources:
+      - path: app
+        excludes:
+          - Info.plist
+          - test
+          - XcodeTests
+    dependencies:
+      - sdk: ServiceManagement.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lawrencebrown.RoonVolume
+        PRODUCT_NAME: RoonVolume
+        INFOPLIST_FILE: app/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: LXNXJJY532
+        ENABLE_HARDENED_RUNTIME: YES
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        MARKETING_VERSION: 1.4.0
+        CURRENT_PROJECT_VERSION: 140
+    postBuildScripts:
+      - name: Copy Roon daemon
+        script: |
+          set -euo pipefail
+          DAEMON_SOURCE="${SRCROOT}/daemon"
+          DAEMON_DESTINATION="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/daemon"
+          if [ ! -d "${DAEMON_SOURCE}/node_modules" ]; then
+            npm --prefix "${DAEMON_SOURCE}" ci
+          fi
+          rm -rf "${DAEMON_DESTINATION}"
+          mkdir -p "${DAEMON_DESTINATION}"
+          cp "${DAEMON_SOURCE}/daemon.js" "${DAEMON_SOURCE}/package.json" "${DAEMON_SOURCE}/package-lock.json" "${DAEMON_DESTINATION}/"
+          cp -R "${DAEMON_SOURCE}/lib" "${DAEMON_SOURCE}/node_modules" "${DAEMON_DESTINATION}/"
+        inputFiles:
+          - $(SRCROOT)/daemon/daemon.js
+          - $(SRCROOT)/daemon/package.json
+          - $(SRCROOT)/daemon/package-lock.json
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/daemon/daemon.js
+
+  RoonVolumeTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: app/XcodeTests
+    dependencies:
+      - target: RoonVolume
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lawrencebrown.RoonVolumeTests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGNING_ALLOWED: NO
+
+schemes:
+  RoonVolume:
+    build:
+      targets:
+        RoonVolume: all
+        RoonVolumeTests: [test]
+    test:
+      targets:
+        - RoonVolumeTests

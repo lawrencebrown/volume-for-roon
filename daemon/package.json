@@ -1,0 +1,18 @@
+{
+  "name": "roon-volume-daemon",
+  "version": "1.4.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Roon volume control daemon for macOS",
+  "main": "daemon.js",
+  "scripts": {
+    "check": "node --check daemon.js && node --test",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "node-roon-api": "git+https://github.com/RoonLabs/node-roon-api.git#055dae6c2ac45b6c738aa3b9e5ac1fd722ed60e8",
+    "node-roon-api-browse": "git+https://github.com/RoonLabs/node-roon-api-browse.git#98adcbaba3a30fd6ce109c1f04cd361536143222",
+    "node-roon-api-image": "git+https://github.com/RoonLabs/node-roon-api-image.git#a5f0efaf2dfb5457e91abe326c3a40d865131d32",
+    "node-roon-api-transport": "git+https://github.com/RoonLabs/node-roon-api-transport.git#2ee60008a4cdb90c34ff3de58bb4b949067f1d20"
+  }
+}
