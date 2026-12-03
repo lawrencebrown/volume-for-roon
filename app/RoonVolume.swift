@@ -2527,6 +2527,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     // The arrow keys move the highlight through the list, as in a menu, and
     // Return plays the highlighted playlist (the first one if none is highlighted).
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        // Escape clears the search first (the field's own behaviour), then closes the menu.
+        if selector == #selector(NSResponder.cancelOperation(_:)) {
+            guard control.stringValue.isEmpty else { return false }
+            control.window?.close()
+            return true
+        }
         let items = keyboardPlaylistItems
         guard !items.isEmpty else { return false }
         let current = items.firstIndex(where: \.isPointerHighlighted)
