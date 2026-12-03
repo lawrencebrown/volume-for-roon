@@ -1740,6 +1740,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         compactPlaylistScrollOffset = 0
         compactPlaylistQuery = ""
         isCompactRandomAlbumZoneChoiceVisible = false
+        installEscapeMonitor()
         refreshNowPlayingIfNeeded()
         pollStatus()
     }
@@ -1747,6 +1748,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     fileprivate func systemPanelDidDisappear() {
         isSystemPanelVisible = false
         panelScreen = nil
+        if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
+        escapeMonitor = nil
         transferSource = nil
         confirmTarget = nil
         panelRevision += 1
@@ -1840,6 +1843,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         scroll.documentView = list
         drawer.addSubview(scroll)
         scroll.contentView.scroll(to: NSPoint(x: 0, y: transferScrollOffset))
+    }
+
+    private var escapeMonitor: Any?
+
+    // Escape closes the menu. While the search field is being edited, its own
+    // handling runs instead: it clears the search first, then closes the menu.
+    private func installEscapeMonitor() {
+        guard escapeMonitor == nil else { return }
+        escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 53,
+                  let window = self?.compactPanelContentView?.window, event.window === window,
+                  !(window.firstResponder is NSTextView) else { return event }
+            window.close()
+            return nil
+        }
     }
 
     // The screen whose menu bar opened the panel, taken from the click.
