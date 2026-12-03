@@ -673,6 +673,27 @@ final class MenuPopoverContainerView: NSView {
     var expandedIndex: Int?
     var extraHeight: CGFloat = 0
 
+    // The playlist list sits between "Playlists..." and "Random Album...".
+    // Like the drawer, it grows from the footer: rows above it move with the
+    // panel's top edge and the rows below it stay put.
+    weak var playlistArea: NSView?
+    var playlistExtra: CGFloat = 0
+
+    func revealPlaylist(height: CGFloat) {
+        guard let playlistArea else { return }
+        let delta = height - playlistExtra
+        guard delta != 0 else { return }
+        let top = playlistArea.frame.maxY
+        for control in subviews where control !== playlistArea && control.frame.midY >= top {
+            control.frame.origin.y += delta
+        }
+        playlistExtra = height
+        frame.size.height += delta
+        playlistArea.frame.size.height = height
+        playlistArea.alphaValue = min(1, height / 40)
+        needsDisplay = true
+    }
+
     func zoneY(_ index: Int) -> CGFloat {
         let shift = expandedIndex.map { index > $0 ? extraHeight : 0 } ?? 0
         return bounds.height - 88 - CGFloat(index) * 93 - shift
@@ -854,7 +875,7 @@ final class MenuPopoverContainerView: NSView {
 
     private func drawFooter() {
         let dividerColor = NSColor.labelColor.withAlphaComponent(0.22)
-        let playlistHeight = showsPlaylistList ? compactPlaylistViewportHeight : 0
+        let playlistHeight = showsPlaylistList ? playlistExtra : 0
         let footerHeight = compactFooterHeight + compactFooterBottomInset + playlistHeight
         dividerColor.setFill()
         if !zones.isEmpty {
@@ -1805,6 +1826,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
+    fileprivate var playlistAreaHeight: CGFloat {
+        isCompactPlaylistListExpanded ? compactPlaylistViewportHeight : 0
+    }
+
     fileprivate func compactPopoverSize() -> NSSize {
         let count = displayedCompactZones().count
         let sectionHeight: CGFloat = 72
@@ -2019,6 +2044,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         let zones = displayedCompactZones()
         compactDisplayedZoneIDs = Set(zones.compactMap(\.identifier))
         container.showsPlaylistList = isCompactPlaylistListExpanded
+        container.playlistExtra = playlistAreaHeight
         container.expandedIndex = zones.firstIndex { $0.identifier == transferSource && transferSource != nil }
         container.extraHeight = transferHeight
         container.zones = zones.map(compactZoneDisplay)
@@ -2084,6 +2110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             let playlistScrollView = makePlaylistScrollView(width: container.bounds.width)
             playlistScrollView.frame.origin.y = compactFooterBottomInset + compactFooterRowHeight * 2
             container.addSubview(playlistScrollView)
+            container.playlistArea = playlistScrollView
             playlistScrollView.updateFadeVisibility()
         }
 
@@ -2508,6 +2535,7 @@ private struct CompactPanelHost: NSViewRepresentable {
     let appDelegate: AppDelegate
     let revision: Int
     let visibleHeight: CGFloat
+    let visiblePlaylistHeight: CGFloat
 
     final class Coordinator {
         var installedRevision = -1
@@ -2523,23 +2551,32 @@ private struct CompactPanelHost: NSViewRepresentable {
         let previous = host.subviews.first as? MenuPopoverContainerView
         let fullHeight = appDelegate.transferHeight
         let height = max(0, visibleHeight)
+        let fullPlaylistHeight = appDelegate.playlistAreaHeight
+        let playlistHeight = max(0, visiblePlaylistHeight)
         // Apply the same height to the window and its contents in this frame, with
         // the top edge fixed. Left to SwiftUI, the window resizes from its bottom
         // edge and jumps away from the menu bar for a frame, as when the playlist
         // list opens or closes. resizePanel does nothing when the size is unchanged.
-        appDelegate.resizePanel(to: appDelegate.compactPopoverSize().height - fullHeight + height)
+        appDelegate.resizePanel(to: appDelegate.compactPopoverSize().height
+            - fullHeight + height - fullPlaylistHeight + playlistHeight)
         // Keep the outgoing list until the last frame of the closing animation.
         if fullHeight == 0, height > 0, let previous, previous.drawer != nil {
             previous.revealDrawer(height: height)
             return
         }
+        if fullPlaylistHeight == 0, playlistHeight > 0, let previous, previous.playlistArea != nil {
+            previous.revealPlaylist(height: playlistHeight)
+            return
+        }
         if context.coordinator.installedRevision == revision {
             previous?.revealDrawer(height: min(height, fullHeight))
+            previous?.revealPlaylist(height: min(playlistHeight, fullPlaylistHeight))
             return
         }
         let content = appDelegate.makeCompactPopoverContent()
         content.autoresizingMask = []
         content.revealDrawer(height: min(height, fullHeight))
+        content.revealPlaylist(height: min(playlistHeight, fullPlaylistHeight))
         previous?.removeFromSuperview()
         host.addSubview(content)
         context.coordinator.installedRevision = revision
@@ -2551,16 +2588,22 @@ private struct AnimatedPanel: View, Animatable {
     let revision: Int
     let baseSize: NSSize
     var drawerHeight: CGFloat
+    var playlistHeight: CGFloat
 
-    var animatableData: CGFloat {
-        get { drawerHeight }
-        set { drawerHeight = newValue }
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(drawerHeight, playlistHeight) }
+        set {
+            drawerHeight = newValue.first
+            playlistHeight = newValue.second
+        }
     }
 
     var body: some View {
         let height = drawerHeight.rounded()
-        CompactPanelHost(appDelegate: appDelegate, revision: revision, visibleHeight: height)
-            .frame(width: baseSize.width, height: baseSize.height + height, alignment: .top)
+        let playlist = playlistHeight.rounded()
+        CompactPanelHost(appDelegate: appDelegate, revision: revision,
+                         visibleHeight: height, visiblePlaylistHeight: playlist)
+            .frame(width: baseSize.width, height: baseSize.height + height + playlist, alignment: .top)
             .transaction { $0.animation = nil }
     }
 }
@@ -2572,10 +2615,12 @@ private struct RoonMenuContent: View {
     var body: some View {
         let size = appDelegate.compactPopoverSize()
         let height = appDelegate.transferHeight
-        let base = NSSize(width: size.width, height: size.height - height)
+        let playlist = appDelegate.playlistAreaHeight
+        let base = NSSize(width: size.width, height: size.height - height - playlist)
         AnimatedPanel(appDelegate: appDelegate, revision: appDelegate.panelRevision,
-                      baseSize: base, drawerHeight: height)
+                      baseSize: base, drawerHeight: height, playlistHeight: playlist)
             .animation(reduceMotion ? nil : .timingCurve(0.4, 0, 0.2, 1, duration: 0.32), value: height)
+            .animation(reduceMotion ? nil : .timingCurve(0.2, 0, 0, 1, duration: 0.22), value: playlist)
             .onAppear { appDelegate.systemPanelDidAppear() }
             .onDisappear { appDelegate.systemPanelDidDisappear() }
     }
