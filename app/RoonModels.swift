@@ -20,6 +20,8 @@ struct RoonZoneSnapshot {
 
     var identifier: String? { zoneID ?? outputID }
     var isPlaying: Bool { state == "playing" }
+    // Roon reports "loading" while a new track starts. Show Pause then, as Roon does.
+    var isPlayingOrLoading: Bool { isPlaying || state == "loading" }
 
     init(_ value: [String: Any]) {
         zoneID = value["zone_id"] as? String

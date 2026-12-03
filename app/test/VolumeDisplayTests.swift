@@ -41,6 +41,9 @@ struct VolumeDisplayTests {
         precondition(!move.isConfirmed(origin: origin, snapshot: snapshot("Recollection")))
         precondition(move.isConfirmed(origin: origin, snapshot: snapshot("LOTF")))
         precondition(!move.isConfirmed(origin: origin, snapshot: snapshot("Next track")))
+        let loading = RoonZoneSnapshot(["zone_id": "KEF", "state": "loading"])
+        precondition(loading.isPlayingOrLoading && !loading.isPlaying)
+        precondition(!RoonZoneSnapshot(["zone_id": "KEF", "state": "paused"]).isPlayingOrLoading)
         print("Swift volume display tests passed")
     }
 }

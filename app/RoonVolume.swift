@@ -261,7 +261,6 @@ class FooterMenuButton: NSButton {
     private var pointerTrackingArea: NSTrackingArea?
     var textOriginY: CGFloat = 7
     var hoverInsetX: CGFloat = 5
-    var hoverTrailingInsetX: CGFloat?
     var hoverInsetY: CGFloat = 5
     var hoverRadius: CGFloat = 5
     var hoverColor = NSColor.unemphasizedSelectedContentBackgroundColor
@@ -328,7 +327,7 @@ class FooterMenuButton: NSButton {
         let hoverRect = NSRect(
             x: hoverInsetX,
             y: hoverInsetY,
-            width: max(0, bounds.width - hoverInsetX - (hoverTrailingInsetX ?? hoverInsetX)),
+            width: max(0, bounds.width - hoverInsetX * 2),
             height: max(0, bounds.height - hoverInsetY * 2)
         )
         if showsRestingBackground {
@@ -1372,6 +1371,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
                 if let pending = self.awaitingPlayback, Date() >= pending.move.deadline {
                     self.awaitingPlayback = nil
                     self.transferring = false
+                    self.pendingTransferTarget = nil
                     self.transferFailed = true
                     self.rebuildCompactPopoverContent()
                 }
@@ -1397,22 +1397,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
                     return
                 }
                 if confirmed {
-                    if self.isSystemPanelVisible && self.transferSource == move.source {
-                        // Keep the rows in place so the change of output is visible.
-                        self.confirmedOutput = move.destination
-                        self.rebuildCompactPopoverContent()
-                        try? await Task.sleep(nanoseconds: 750_000_000)
-                        self.confirmedOutput = nil
-                    }
+                    let keepsListOpen = self.isSystemPanelVisible && self.transferSource == move.source
                     self.compactZoneOrder = move.replacingSource(in: pending.order)
                     self.hiddenCompactZoneIDs.remove(move.destination)
                     UserDefaults.standard.set(Array(self.hiddenCompactZoneIDs), forKey: hiddenCompactZoneIDsKey)
-                    self.transferSource = nil
+                    // Like the system output pickers, keep the list open and move the
+                    // current mark. The header and the list update in the same pass.
+                    self.transferSource = keepsListOpen ? move.destination : nil
                 } else {
                     self.transferFailed = true
                 }
                 self.awaitingPlayback = nil
                 self.transferring = false
+                self.pendingTransferTarget = nil
             }
             self.controlledZone = snapshot.selectedZone
             self.playingZones = snapshot.playingZones
@@ -1625,7 +1622,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     private var transferSource: String?
     private var confirmTarget: String?
-    private var confirmedOutput: String?
+    private var pendingTransferTarget: String?
     private var transferScrollOffset: CGFloat = 0
     private var transferring = false
     private var awaitingPlayback: (move: PlaybackMove, order: [String], origin: RoonZoneSnapshot)?
@@ -1669,11 +1666,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         drawer.layer?.masksToBounds = true
         view.drawer = drawer
         view.addSubview(drawer)
-        let targets = availableZones.filter { $0.zoneID == source } + transferTargets
+        // Keep one order, so rows stay put when the current output changes.
+        let targets = availableZones.filter { $0.zoneID != nil }
         var heading = "Output"
         if transferFailed { heading = "Roon did not confirm the transfer." }
         if confirmTarget != nil { heading = "Select again to replace playback" }
-        if transferring && confirmedOutput == nil { heading = "Moving playback…" }
+        if transferring { heading = "Moving playback…" }
         let title = NSTextField(labelWithString: heading)
         title.font = .systemFont(ofSize: 12, weight: .bold)
         title.textColor = .labelColor
@@ -1690,7 +1688,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         for (index, zone) in targets.enumerated() {
             guard let id = zone.zoneID else { continue }
             let row = OutputMenuButton(frame: NSRect(x: 0, y: CGFloat(index) * 32, width: 300, height: 32))
-            row.isCurrent = id == (confirmedOutput ?? source)
+            row.isCurrent = id == source
+            // Mark the chosen output while Roon moves playback to it.
+            row.showsRestingBackground = transferring && id == pendingTransferTarget
             row.symbolName = OutputMenuButton.symbol(for: zone.name)
             let name = zone.name + (zone.isPlaying && id != source && !row.isCurrent ? "  ·  Playing" : "")
             row.hoverColor = NSColor.labelColor.withAlphaComponent(0.12)
@@ -1707,9 +1707,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         scroll.documentView = list
         drawer.addSubview(scroll)
         scroll.contentView.scroll(to: NSPoint(x: 0, y: transferScrollOffset))
-        if let confirmedOutput, let row = list.subviews.first(where: { $0.identifier?.rawValue == confirmedOutput }) {
-            list.scrollToVisible(row.frame)
-        }
     }
 
     fileprivate func resizePanel(to height: CGFloat) {
@@ -1747,6 +1744,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         guard let origin = current.first(where: { $0.identifier == source }) else { return }
         let originalOrder = current.compactMap(\.identifier)
         transferring = true
+        pendingTransferTarget = target
         confirmTarget = nil
         rebuildCompactPopoverContent()
         Task { @MainActor in
@@ -1760,6 +1758,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
                 return
             }
             transferring = false
+            pendingTransferTarget = nil
             if response?["needsConfirmation"] as? Bool == true {
                 confirmTarget = target
             } else {
@@ -1919,7 +1918,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func zoneControls(_ zone: RoonZoneSnapshot) -> [MenuControl] {
-        let isZonePlaying = zone.isPlaying
+        let isZonePlaying = zone.isPlayingOrLoading
         let isZoneMuted = zone.isMuted
         var controls = [
             MenuControl(title: "Volume Down", symbol: "minus", action: .volumeDown),
@@ -2215,7 +2214,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             button.playlistTitle = title
             button.textOriginY = 5
             button.hoverInsetY = 2
-            button.hoverTrailingInsetX = scrollView.hasVerticalScroller ? 14 : nil
             button.isEnabled = rowsAreEnabled
             if rowsAreEnabled {
                 button.target = self
@@ -2434,7 +2432,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     @objc private func zonePopoverControlClicked(_ sender: ZoneControlButton) {
         let isPausing = sender.controlAction == .playPause
             && displayedCompactZones().contains { zone in
-                zone.identifier == sender.zoneIdentifier && zone.isPlaying
+                zone.identifier == sender.zoneIdentifier && zone.isPlayingOrLoading
             }
         if isPausing {
             beginPausingStatus(for: sender.zoneIdentifier)
