@@ -12,6 +12,8 @@ private let compactZoneHideThreshold = 10 * 60
 private let appearanceChangedNotification = Notification.Name("RoonVolumeAppearanceChanged")
 private let compactPlaylistRowHeight: CGFloat = 28
 private let compactPlaylistViewportHeight: CGFloat = compactPlaylistRowHeight * 4
+private let compactPlaylistSearchHeight: CGFloat = 32
+private let compactPlaylistAreaHeight: CGFloat = compactPlaylistSearchHeight + compactPlaylistViewportHeight
 private let compactFooterRowHeight: CGFloat = 32
 private let compactFooterHeight: CGFloat = compactFooterRowHeight * 4
 private let compactFooterBottomInset: CGFloat = 1
@@ -495,6 +497,45 @@ final class PlaylistZoneButton: FooterMenuButton {
 
 final class RandomAlbumZoneButton: FooterMenuButton {
     var zoneIdentifier = ""
+}
+
+// Holds the search field above the playlist rows. It clips its children so
+// they stay inside the list while it opens and closes.
+final class PlaylistAreaView: NSView {
+    weak var searchField: NSSearchField?
+    weak var scrollView: PlaylistScrollView?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        let listHeight = max(0, bounds.height - compactPlaylistSearchHeight)
+        scrollView?.frame = NSRect(x: 0, y: 0, width: bounds.width, height: listHeight)
+        if let searchField {
+            let fieldHeight = searchField.frame.height
+            searchField.frame.origin = NSPoint(x: 12,
+                y: listHeight + (compactPlaylistSearchHeight - fieldHeight) / 2)
+            searchField.frame.size.width = bounds.width - 24
+        }
+    }
+}
+
+// Takes focus as soon as it is on screen, so typing after opening the list
+// goes straight into the search.
+final class PlaylistSearchField: NSSearchField {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window else { return }
+        window.makeFirstResponder(self)
+        currentEditor()?.selectedRange = NSRange(location: stringValue.utf16.count, length: 0)
+    }
 }
 
 final class FlippedPlaylistView: NSView {
@@ -1378,7 +1419,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
 
 // ── App Delegate ─────────────────────────────────────────────────────────────
 
-final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
+final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSearchFieldDelegate {
     @Published var menuBarImage = NSImage(systemSymbolName: "r.circle.fill", accessibilityDescription: "Volume for Roon")!
     @Published var panelRevision = 0
     @Published var statusMessage = "Starting..."
@@ -1405,6 +1446,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     var compactPlaylistZoneChoiceTitle: String?
     private var isStartingPlayback = false
     var compactPlaylistScrollOffset: CGFloat = 0
+    var compactPlaylistQuery = ""
+    private weak var compactPlaylistScrollView: PlaylistScrollView?
     var isCompactRandomAlbumZoneChoiceVisible = false
     var hiddenCompactZoneIDs = Set(UserDefaults.standard.stringArray(forKey: hiddenCompactZoneIDsKey) ?? [])
     var compactStatusAnimationTimer: Timer?
@@ -1693,6 +1736,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         isCompactPlaylistListExpanded = false
         compactPlaylistZoneChoiceTitle = nil
         compactPlaylistScrollOffset = 0
+        compactPlaylistQuery = ""
         isCompactRandomAlbumZoneChoiceVisible = false
         refreshNowPlayingIfNeeded()
         pollStatus()
@@ -1867,14 +1911,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     fileprivate var playlistAreaHeight: CGFloat {
-        isCompactPlaylistListExpanded ? compactPlaylistViewportHeight : 0
+        isCompactPlaylistListExpanded ? compactPlaylistAreaHeight : 0
     }
 
     fileprivate func compactPopoverSize() -> NSSize {
         let count = displayedCompactZones().count
         let sectionHeight: CGFloat = 72
         let separatorHeight = CGFloat(max(0, count - 1)) * 21
-        let playlistHeight = isCompactPlaylistListExpanded ? compactPlaylistViewportHeight : 0
+        let playlistHeight = playlistAreaHeight
         let footerHeight = compactFooterHeight + compactFooterBottomInset + playlistHeight
         let zonePadding: CGFloat = count > 0 ? 32 : 0
         return NSSize(
@@ -2117,7 +2161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             }
         }
 
-        let playlistHeight = isCompactPlaylistListExpanded ? compactPlaylistViewportHeight : 0
+        let playlistHeight = playlistAreaHeight
         let openRoonButton = FooterMenuButton(
             frame: NSRect(
                 x: 0,
@@ -2147,11 +2191,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         container.addSubview(playlistsButton)
 
         if isCompactPlaylistListExpanded {
-            let playlistScrollView = makePlaylistScrollView(width: container.bounds.width)
-            playlistScrollView.frame.origin.y = compactFooterBottomInset + compactFooterRowHeight * 2
-            container.addSubview(playlistScrollView)
-            container.playlistArea = playlistScrollView
-            playlistScrollView.updateFadeVisibility()
+            let area = makePlaylistArea(width: container.bounds.width)
+            area.frame.origin.y = compactFooterBottomInset + compactFooterRowHeight * 2
+            container.addSubview(area)
+            container.playlistArea = area
+            area.scrollView?.updateFadeVisibility()
         }
 
         if isCompactRandomAlbumZoneChoiceVisible, choosablePlayingZones.count > 1 {
@@ -2199,6 +2243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         isCompactPlaylistListExpanded.toggle()
         compactPlaylistZoneChoiceTitle = nil
         compactPlaylistScrollOffset = 0
+        compactPlaylistQuery = ""
         isCompactRandomAlbumZoneChoiceVisible = false
         if isCompactPlaylistListExpanded, compactPlaylists.isEmpty {
             isLoadingCompactPlaylists = true
@@ -2254,24 +2299,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         return row
     }
 
-    private func makePlaylistScrollView(width: CGFloat) -> PlaylistScrollView {
-        let scrollView = PlaylistScrollView(
-            frame: NSRect(
-                x: 0,
-                y: compactFooterBottomInset + compactFooterRowHeight,
-                width: width,
-                height: compactPlaylistViewportHeight
-            )
-        )
+    private func makePlaylistArea(width: CGFloat) -> PlaylistAreaView {
+        let area = PlaylistAreaView(frame: NSRect(x: 0, y: 0, width: width, height: compactPlaylistAreaHeight))
+
+        let scrollView = PlaylistScrollView(frame: .zero)
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = false
         scrollView.hasHorizontalScroller = false
-        scrollView.hasVerticalScroller = compactPlaylists.count > 4
         scrollView.autohidesScrollers = true
         scrollView.scrollerStyle = .overlay
         scrollView.onScrollOffsetChanged = { [weak self] offset in
             self?.compactPlaylistScrollOffset = offset
         }
+        area.addSubview(scrollView)
+        area.scrollView = scrollView
+        compactPlaylistScrollView = scrollView
+
+        let field = PlaylistSearchField(frame: NSRect(x: 0, y: 0, width: width - 24, height: 22))
+        field.controlSize = .small
+        field.font = .systemFont(ofSize: NSFont.systemFontSize(for: .small))
+        field.sizeToFit()
+        field.placeholderString = "Search Playlists"
+        field.stringValue = compactPlaylistQuery
+        field.sendsSearchStringImmediately = true
+        field.delegate = self
+        field.target = self
+        field.action = #selector(compactPlaylistSearchChanged(_:))
+        field.setAccessibilityLabel("Search Playlists")
+        area.addSubview(field)
+        area.searchField = field
+
+        area.resizeSubviews(withOldSize: area.bounds.size)
+        fillPlaylistRows(in: scrollView)
+        return area
+    }
+
+    private var filteredCompactPlaylists: [String] {
+        let query = compactPlaylistQuery.trimmingCharacters(in: .whitespaces)
+        guard !query.isEmpty else { return compactPlaylists }
+        return compactPlaylists.filter { $0.localizedStandardContains(query) }
+    }
+
+    @objc private func compactPlaylistSearchChanged(_ sender: NSSearchField) {
+        guard sender.stringValue != compactPlaylistQuery else { return }
+        compactPlaylistQuery = sender.stringValue
+        compactPlaylistZoneChoiceTitle = nil
+        compactPlaylistScrollOffset = 0
+        if let scrollView = compactPlaylistScrollView { fillPlaylistRows(in: scrollView) }
+    }
+
+    private func fillPlaylistRows(in scrollView: PlaylistScrollView) {
+        let width = scrollView.frame.width
+        let matches = filteredCompactPlaylists
+        scrollView.hasVerticalScroller = matches.count > 4
 
         let rowTitles: [String]
         let rowsAreEnabled: Bool
@@ -2284,8 +2364,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         } else if compactPlaylists.isEmpty {
             rowTitles = ["No playlists"]
             rowsAreEnabled = false
+        } else if matches.isEmpty {
+            rowTitles = ["No matching playlists"]
+            rowsAreEnabled = false
         } else {
-            rowTitles = compactPlaylists
+            rowTitles = matches
             rowsAreEnabled = true
         }
 
@@ -2329,7 +2412,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         let maxOffset = max(0, documentHeight - compactPlaylistViewportHeight)
         scrollView.contentView.scroll(to: NSPoint(x: 0, y: min(compactPlaylistScrollOffset, maxOffset)))
         scrollView.reflectScrolledClipView(scrollView.contentView)
-        return scrollView
     }
 
     private func makePlaylistZoneChoiceRow(
@@ -2399,6 +2481,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
                 self.rebuildCompactPopoverContent()
             }
         }
+    }
+
+    // Return plays the first match, as if its row were clicked.
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        guard selector == #selector(NSResponder.insertNewline(_:)),
+              let documentView = compactPlaylistScrollView?.documentView,
+              let first = documentView.subviews
+                .compactMap({ $0 as? PlaylistMenuButton })
+                .filter(\.isEnabled)
+                .min(by: { $0.frame.minY < $1.frame.minY }) else { return false }
+        compactPlaylistClicked(first)
+        return true
     }
 
     @objc private func compactPlaylistClicked(_ sender: PlaylistMenuButton) {
