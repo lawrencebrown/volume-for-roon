@@ -282,6 +282,35 @@ class FooterMenuButton: NSButton {
         didSet { if oldValue != isHighlighted { needsDisplay = true } }
     }
 
+    private var busyIndicator: NSProgressIndicator?
+
+    // Keeps the row pressed while its action runs. A spinner appears only if
+    // the action is slow, so quick actions do not flash anything.
+    var isBusy = false {
+        didSet {
+            guard oldValue != isBusy else { return }
+            needsDisplay = true
+            busyIndicator?.removeFromSuperview()
+            busyIndicator = nil
+            guard isBusy, !centersTitle else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, self.isBusy, self.busyIndicator == nil else { return }
+                let size: CGFloat = 14
+                let spinner = NSProgressIndicator(frame: NSRect(
+                    x: self.bounds.width - size - 16,
+                    y: round((self.bounds.height - size) / 2),
+                    width: size,
+                    height: size
+                ))
+                spinner.style = .spinning
+                spinner.controlSize = .small
+                spinner.startAnimation(nil)
+                self.addSubview(spinner)
+                self.busyIndicator = spinner
+            }
+        }
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let pointerTrackingArea {
@@ -295,6 +324,12 @@ class FooterMenuButton: NSButton {
         )
         addTrackingArea(trackingArea)
         pointerTrackingArea = trackingArea
+        // AppKit sends no mouseEntered to a row created under the cursor, as
+        // after the menu rebuilds. Check the pointer so the hover stays.
+        if let window, window.isVisible {
+            let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            if visibleRect.contains(point) { setPointerInside(true) }
+        }
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -338,11 +373,11 @@ class FooterMenuButton: NSButton {
                 yRadius: hoverRadius
             ).fill()
         }
-        if (isPointerInside || isHighlighted) && isEnabled {
+        if (isPointerInside || isHighlighted || isBusy) && isEnabled {
             let hoverPath = NSBezierPath(roundedRect: hoverRect, xRadius: hoverRadius, yRadius: hoverRadius)
             hoverColor.setFill()
             hoverPath.fill()
-            if isHighlighted {
+            if isHighlighted || isBusy {
                 NSColor.labelColor.withAlphaComponent(0.08).setFill()
                 hoverPath.fill()
             }
@@ -1319,6 +1354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     var compactPlaylistLoadFailed = false
     var isCompactPlaylistListExpanded = false
     var compactPlaylistZoneChoiceTitle: String?
+    private var isStartingPlayback = false
     var compactPlaylistScrollOffset: CGFloat = 0
     var isCompactRandomAlbumZoneChoiceVisible = false
     var hiddenCompactZoneIDs = Set(UserDefaults.standard.stringArray(forKey: hiddenCompactZoneIDsKey) ?? [])
@@ -2318,9 +2354,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func startCompactPlaylist(_ playlistTitle: String, on zoneIdentifier: String?, sender: FooterMenuButton) {
-        sender.title = "Starting..."
-        sender.isEnabled = false
-        sender.needsDisplay = true
+        guard !isStartingPlayback else { return }
+        isStartingPlayback = true
+        sender.isBusy = true
 
         let encodedTitle = encodedURLComponent(playlistTitle)
         var path = "/play-playlist/\(encodedTitle)"
@@ -2330,14 +2366,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         }
         Task { @MainActor in
             let response = await daemonRequest(path, method: "POST")
-            if response?["error"] != nil || response == nil {
+            self.isStartingPlayback = false
+            sender.isBusy = false
+            // Rebuild only to close the zone choice; otherwise the row stays as it is.
+            if self.compactPlaylistZoneChoiceTitle != nil {
                 self.compactPlaylistZoneChoiceTitle = nil
                 self.rebuildCompactPopoverContent()
+            }
+            if response?["error"] != nil || response == nil {
                 NSSound.beep()
                 return
             }
-            self.compactPlaylistZoneChoiceTitle = nil
-            self.rebuildCompactPopoverContent()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
                 self?.pollStatus()
             }
@@ -2361,9 +2400,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func startCompactRandomAlbum(on zoneIdentifier: String?, sender: FooterMenuButton) {
-        sender.title = "Starting..."
-        sender.isEnabled = false
-        sender.needsDisplay = true
+        guard !isStartingPlayback else { return }
+        isStartingPlayback = true
+        sender.isBusy = true
 
         var path = "/play-random-album"
         if let zoneIdentifier {
@@ -2372,14 +2411,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         }
         Task { @MainActor in
             let response = await daemonRequest(path, method: "POST")
-            if response?["error"] != nil || response == nil {
+            self.isStartingPlayback = false
+            sender.isBusy = false
+            if self.isCompactRandomAlbumZoneChoiceVisible {
                 self.isCompactRandomAlbumZoneChoiceVisible = false
                 self.rebuildCompactPopoverContent()
+            }
+            if response?["error"] != nil || response == nil {
                 NSSound.beep()
                 return
             }
-            self.isCompactRandomAlbumZoneChoiceVisible = false
-            self.rebuildCompactPopoverContent()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                 self?.pollStatus()
             }
