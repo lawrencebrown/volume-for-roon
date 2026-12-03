@@ -12,7 +12,7 @@ private let compactZoneHideThreshold = 10 * 60
 private let appearanceChangedNotification = Notification.Name("RoonVolumeAppearanceChanged")
 private let compactPlaylistRowHeight: CGFloat = 28
 private let compactPlaylistViewportHeight: CGFloat = compactPlaylistRowHeight * 4
-private let compactPlaylistSearchHeight: CGFloat = 32
+private let compactPlaylistSearchHeight: CGFloat = 38
 private let compactPlaylistAreaHeight: CGFloat = compactPlaylistSearchHeight + compactPlaylistViewportHeight
 private let compactFooterRowHeight: CGFloat = 32
 private let compactFooterHeight: CGFloat = compactFooterRowHeight * 4
@@ -342,6 +342,8 @@ class FooterMenuButton: NSButton {
         setPointerInside(false)
     }
 
+    var isPointerHighlighted: Bool { isPointerInside }
+
     func setPointerInside(_ isInside: Bool) {
         if isInside {
             if let activeButton = Self.activePointerButton, activeButton !== self {
@@ -520,9 +522,9 @@ final class PlaylistAreaView: NSView {
         scrollView?.frame = NSRect(x: 0, y: 0, width: bounds.width, height: listHeight)
         if let searchField {
             let fieldHeight = searchField.frame.height
-            searchField.frame.origin = NSPoint(x: 12,
+            searchField.frame.origin = NSPoint(x: 10,
                 y: listHeight + (compactPlaylistSearchHeight - fieldHeight) / 2)
-            searchField.frame.size.width = bounds.width - 24
+            searchField.frame.size.width = bounds.width - 20
         }
     }
 }
@@ -2315,10 +2317,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         area.scrollView = scrollView
         compactPlaylistScrollView = scrollView
 
-        let field = PlaylistSearchField(frame: NSRect(x: 0, y: 0, width: width - 24, height: 22))
-        field.controlSize = .small
-        field.font = .systemFont(ofSize: NSFont.systemFontSize(for: .small))
-        field.sizeToFit()
+        let field = PlaylistSearchField(frame: NSRect(x: 0, y: 0, width: width - 20, height: 28))
+        field.font = .systemFont(ofSize: 13)
+        field.focusRingType = .none
         field.placeholderString = "Search Playlists"
         field.stringValue = compactPlaylistQuery
         field.sendsSearchStringImmediately = true
@@ -2412,6 +2413,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         let maxOffset = max(0, documentHeight - compactPlaylistViewportHeight)
         scrollView.contentView.scroll(to: NSPoint(x: 0, y: min(compactPlaylistScrollOffset, maxOffset)))
         scrollView.reflectScrolledClipView(scrollView.contentView)
+
+        // After Return opens a zone choice, keep the keyboard on it. Wait a turn,
+        // so the row under the pointer does not take the highlight back.
+        if selectsFirstZoneAfterRebuild, compactPlaylistZoneChoiceTitle != nil {
+            selectsFirstZoneAfterRebuild = false
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let first = self.keyboardPlaylistItems.first(where: { $0 is PlaylistZoneButton })
+                else { return }
+                self.highlightKeyboardItem(first)
+            }
+        }
     }
 
     private func makePlaylistZoneChoiceRow(
@@ -2483,16 +2495,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         }
     }
 
-    // Return plays the first match, as if its row were clicked.
+    private var selectsFirstZoneAfterRebuild = false
+
+    // The rows you can reach with the arrow keys, top to bottom and left to right:
+    // playlists, and the zone buttons of a playlist waiting for a zone choice.
+    private var keyboardPlaylistItems: [FooterMenuButton] {
+        guard let documentView = compactPlaylistScrollView?.documentView else { return [] }
+        var items: [FooterMenuButton] = []
+        func collect(_ view: NSView) {
+            for child in view.subviews {
+                if let button = child as? FooterMenuButton {
+                    if button.isEnabled { items.append(button) }
+                } else {
+                    collect(child)
+                }
+            }
+        }
+        collect(documentView)
+        func origin(_ button: NSView) -> NSPoint { documentView.convert(button.bounds.origin, from: button) }
+        return items.sorted {
+            let a = origin($0), b = origin($1)
+            return a.y == b.y ? a.x < b.x : a.y < b.y
+        }
+    }
+
+    private func highlightKeyboardItem(_ item: FooterMenuButton) {
+        item.setPointerInside(true)
+        item.scrollToVisible(item.bounds)
+    }
+
+    // The arrow keys move the highlight through the list, as in a menu, and
+    // Return plays the highlighted playlist (the first one if none is highlighted).
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-        guard selector == #selector(NSResponder.insertNewline(_:)),
-              let documentView = compactPlaylistScrollView?.documentView,
-              let first = documentView.subviews
-                .compactMap({ $0 as? PlaylistMenuButton })
-                .filter(\.isEnabled)
-                .min(by: { $0.frame.minY < $1.frame.minY }) else { return false }
-        compactPlaylistClicked(first)
-        return true
+        let items = keyboardPlaylistItems
+        guard !items.isEmpty else { return false }
+        let current = items.firstIndex(where: \.isPointerHighlighted)
+        switch selector {
+        case #selector(NSResponder.moveDown(_:)):
+            highlightKeyboardItem(items[current.map { min($0 + 1, items.count - 1) } ?? 0])
+            return true
+        case #selector(NSResponder.moveUp(_:)):
+            highlightKeyboardItem(items[current.map { max($0 - 1, 0) } ?? 0])
+            return true
+        case #selector(NSResponder.insertNewline(_:)):
+            let item = items[current ?? 0]
+            selectsFirstZoneAfterRebuild = item is PlaylistMenuButton && choosablePlayingZones.count > 1
+            item.performClick(nil)
+            return true
+        default:
+            return false
+        }
     }
 
     @objc private func compactPlaylistClicked(_ sender: PlaylistMenuButton) {
