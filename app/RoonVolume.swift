@@ -274,6 +274,13 @@ class FooterMenuButton: NSButton {
         super.init(frame: frameRect)
         isBordered = false
         focusRingType = .none
+        // The default pressed state dims the whole row to a pale fill. Draw a
+        // darker fill instead, as native menu rows do.
+        (cell as? NSButtonCell)?.highlightsBy = []
+    }
+
+    override var isHighlighted: Bool {
+        didSet { if oldValue != isHighlighted { needsDisplay = true } }
     }
 
     override func updateTrackingAreas() {
@@ -332,13 +339,14 @@ class FooterMenuButton: NSButton {
                 yRadius: hoverRadius
             ).fill()
         }
-        if isPointerInside && isEnabled {
+        if (isPointerInside || isHighlighted) && isEnabled {
+            let hoverPath = NSBezierPath(roundedRect: hoverRect, xRadius: hoverRadius, yRadius: hoverRadius)
             hoverColor.setFill()
-            NSBezierPath(
-                roundedRect: hoverRect,
-                xRadius: hoverRadius,
-                yRadius: hoverRadius
-            ).fill()
+            hoverPath.fill()
+            if isHighlighted {
+                NSColor.labelColor.withAlphaComponent(0.08).setFill()
+                hoverPath.fill()
+            }
         }
         drawRowContent()
         fadeAtScrolledEdges()
