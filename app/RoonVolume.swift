@@ -426,66 +426,70 @@ final class FlippedPlaylistView: NSView {
     override var isFlipped: Bool { true }
 }
 
-final class PlaylistFadeOverlayView: NSView {
-    var trailingInset: CGFloat = 0 {
-        didSet { needsDisplay = true }
-    }
-    var showsTopFade = false {
-        didSet { if oldValue != showsTopFade { needsDisplay = true } }
-    }
-    var showsBottomFade = false {
-        didSet { if oldValue != showsBottomFade { needsDisplay = true } }
-    }
-
-    override var isOpaque: Bool { false }
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        nil
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        let fadeWidth = max(0, bounds.width - trailingInset)
-        guard fadeWidth > 0 else { return }
-        if showsTopFade {
-            drawFade(fromTop: true, width: fadeWidth)
-        }
-        if showsBottomFade {
-            drawFade(fromTop: false, width: fadeWidth)
-        }
-    }
-
-    private func drawFade(fromTop: Bool, width: CGFloat) {
-        let fadeHeight: CGFloat = 14
-        let steps = 10
-        let bandHeight = fadeHeight / CGFloat(steps)
-        for step in 0..<steps {
-            let progress = CGFloat(step) / CGFloat(max(1, steps - 1))
-            let alpha = 0.48 * (1 - progress)
-            let y = fromTop
-                ? bounds.maxY - CGFloat(step + 1) * bandHeight
-                : CGFloat(step) * bandHeight
-            NSColor.windowBackgroundColor.withAlphaComponent(alpha).setFill()
-            NSRect(x: 0, y: y, width: width, height: bandHeight + 0.5).fill()
-        }
-    }
-}
-
+// Fades rows out at the scrolled edges with an alpha mask, so the menu's own
+// material shows through instead of a painted band.
 final class PlaylistScrollView: NSScrollView {
-    weak var fadeOverlay: PlaylistFadeOverlayView?
     var onScrollOffsetChanged: ((CGFloat) -> Void)?
+    private let fadeHeight: CGFloat = 14
+    private let fadeMask = CALayer()
+    private let fadeGradient = CAGradientLayer()
+    private let scrollerMask = CALayer()
+    private var showsTopFade = false
+    private var showsBottomFade = false
 
     override func reflectScrolledClipView(_ clipView: NSClipView) {
         super.reflectScrolledClipView(clipView)
         updateFadeVisibility()
     }
 
+    override func layout() {
+        super.layout()
+        updateFadeMask()
+    }
+
     func updateFadeVisibility() {
         let offset = contentView.bounds.origin.y
         let maxOffset = max(0, (documentView?.bounds.height ?? 0) - contentView.bounds.height)
-        fadeOverlay?.showsTopFade = offset > 0.5
-        fadeOverlay?.showsBottomFade = offset < maxOffset - 0.5
+        let top = offset > 0.5
+        let bottom = offset < maxOffset - 0.5
+        if top != showsTopFade || bottom != showsBottomFade || layer?.mask == nil {
+            showsTopFade = top
+            showsBottomFade = bottom
+            updateFadeMask()
+        }
         onScrollOffsetChanged?(offset)
+    }
+
+    private func updateFadeMask() {
+        wantsLayer = true
+        guard let layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if layer.mask !== fadeMask {
+            scrollerMask.backgroundColor = NSColor.black.cgColor
+            fadeMask.addSublayer(fadeGradient)
+            fadeMask.addSublayer(scrollerMask)
+            layer.mask = fadeMask
+        }
+        // Keep the overlay scroller fully visible.
+        let scrollerWidth: CGFloat = hasVerticalScroller ? 14 : 0
+        let contentWidth = max(0, bounds.width - scrollerWidth)
+        fadeMask.frame = bounds
+        fadeGradient.frame = CGRect(x: 0, y: 0, width: contentWidth, height: bounds.height)
+        scrollerMask.frame = CGRect(x: contentWidth, y: 0, width: scrollerWidth, height: bounds.height)
+
+        let opaque = NSColor.black.cgColor
+        let clear = NSColor.clear.cgColor
+        let fraction = NSNumber(value: Double(min(0.5, fadeHeight / max(bounds.height, 1))))
+        // Gradient runs from the layer's minimum y to its maximum y.
+        let (startEdge, endEdge) = layer.isGeometryFlipped
+            ? (showsTopFade, showsBottomFade)
+            : (showsBottomFade, showsTopFade)
+        fadeGradient.startPoint = CGPoint(x: 0.5, y: 0)
+        fadeGradient.endPoint = CGPoint(x: 0.5, y: 1)
+        fadeGradient.colors = [startEdge ? clear : opaque, opaque, opaque, endEdge ? clear : opaque]
+        fadeGradient.locations = [0, fraction, NSNumber(value: 1 - fraction.doubleValue), 1]
+        CATransaction.commit()
     }
 }
 
@@ -2038,12 +2042,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             let playlistScrollView = makePlaylistScrollView(width: container.bounds.width)
             playlistScrollView.frame.origin.y = compactFooterBottomInset + compactFooterRowHeight * 2
             container.addSubview(playlistScrollView)
-            let fadeOverlay = PlaylistFadeOverlayView(frame: playlistScrollView.frame)
-            fadeOverlay.autoresizingMask = [.width]
-            fadeOverlay.trailingInset = playlistScrollView.hasVerticalScroller ? 14 : 0
-            playlistScrollView.fadeOverlay = fadeOverlay
             playlistScrollView.updateFadeVisibility()
-            container.addSubview(fadeOverlay)
         }
 
         if isCompactRandomAlbumZoneChoiceVisible, choosablePlayingZones.count > 1 {
