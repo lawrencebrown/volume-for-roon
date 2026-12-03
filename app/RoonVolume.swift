@@ -1661,6 +1661,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     fileprivate func systemPanelDidAppear() {
         isSystemPanelVisible = true
+        panelScreen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
         isCompactPlaylistListExpanded = false
         compactPlaylistZoneChoiceTitle = nil
         compactPlaylistScrollOffset = 0
@@ -1671,6 +1672,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     fileprivate func systemPanelDidDisappear() {
         isSystemPanelVisible = false
+        panelScreen = nil
         transferSource = nil
         confirmTarget = nil
         panelRevision += 1
@@ -1766,13 +1768,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         scroll.contentView.scroll(to: NSPoint(x: 0, y: transferScrollOffset))
     }
 
+    // The screen whose menu bar opened the panel, taken from the click.
+    private var panelScreen: NSScreen?
+
     fileprivate func resizePanel(to height: CGFloat) {
-        guard let window = compactPanelContentView?.window, window.isVisible else { return }
+        guard let window = compactPanelContentView?.window, window.isVisible,
+              let screen = panelScreen ?? window.screen else { return }
         var frame = window.frame
+        // Pin the top edge only while the window hangs from this screen's menu bar.
+        // Opened from another display, the window briefly keeps its old position;
+        // pinning it there would leave the panel half off screen.
+        let menuBarBottom = screen.visibleFrame.maxY
+        guard frame.maxY > menuBarBottom - 24, frame.maxY <= screen.frame.maxY,
+              screen.frame.minX...screen.frame.maxX ~= frame.midX else { return }
         let top = frame.maxY
         frame.size.height = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 300, height: height)).height
         frame.origin.y = top - frame.height
-        guard let screen = window.screen, frame.minY >= screen.visibleFrame.minY else { return }
+        guard frame.minY >= screen.visibleFrame.minY else { return }
         guard frame != window.frame else { return }
         window.setFrame(frame, display: false, animate: false)
     }
