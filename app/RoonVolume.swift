@@ -2523,10 +2523,11 @@ private struct CompactPanelHost: NSViewRepresentable {
         let previous = host.subviews.first as? MenuPopoverContainerView
         let fullHeight = appDelegate.transferHeight
         let height = max(0, visibleHeight)
-        // Apply the same height to the window and its contents in this frame.
-        if previous?.drawer != nil || fullHeight > 0 {
-            appDelegate.resizePanel(to: appDelegate.compactPopoverSize().height - fullHeight + height)
-        }
+        // Apply the same height to the window and its contents in this frame, with
+        // the top edge fixed. Left to SwiftUI, the window resizes from its bottom
+        // edge and jumps away from the menu bar for a frame, as when the playlist
+        // list opens or closes. resizePanel does nothing when the size is unchanged.
+        appDelegate.resizePanel(to: appDelegate.compactPopoverSize().height - fullHeight + height)
         // Keep the outgoing list until the last frame of the closing animation.
         if fullHeight == 0, height > 0, let previous, previous.drawer != nil {
             previous.revealDrawer(height: height)
