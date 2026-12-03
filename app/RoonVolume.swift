@@ -530,6 +530,18 @@ final class PlaylistScrollView: NSScrollView {
     }
 }
 
+private final class SeparatorOverlayView: NSView {
+    var drawDividers: (() -> Void)?
+
+    override var allowsVibrancy: Bool { true }
+    override var isOpaque: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        drawDividers?()
+    }
+}
+
 final class MenuPopoverContainerView: NSView {
     var zones: [CompactZoneDisplay] = [] {
         didSet {
@@ -557,8 +569,20 @@ final class MenuPopoverContainerView: NSView {
 
     override var isOpaque: Bool { false }
 
+    // Dividers are drawn in their own vibrant layer with the system separator
+    // colour, so they blend with the menu material like the system's own menus.
+    private let separators = SeparatorOverlayView()
+
+    override var needsDisplay: Bool {
+        didSet { if needsDisplay { separators.needsDisplay = true } }
+    }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        separators.frame = bounds
+        separators.autoresizingMask = [.width, .height]
+        separators.drawDividers = { [weak self] in self?.drawDividers() }
+        addSubview(separators)
     }
 
     override func updateTrackingAreas() {
@@ -612,19 +636,24 @@ final class MenuPopoverContainerView: NSView {
         for (index, zone) in zones.enumerated() {
             let rowY = zoneY(index)
             drawZone(zone, at: rowY, showsHideOverlay: hoveredHideZoneIdentifier == zone.identifier)
+        }
+    }
+
+    fileprivate func drawDividers() {
+        let color = NSColor.separatorColor
+        for index in zones.indices {
+            let rowY = zoneY(index)
             if expandedIndex == index, extraHeight > 0 {
-                // Draw with the other dividers, outside the animated opacity mask.
-                let opacity = min(1, extraHeight / 32)
-                NSColor.labelColor.withAlphaComponent(0.22 * opacity).setFill()
+                // Drawn with the other dividers, outside the drawer's animated opacity mask.
+                color.withAlphaComponent(color.alphaComponent * min(1, extraHeight / 32)).setFill()
                 NSRect(x: 14, y: rowY - 16, width: max(0, bounds.width - 28), height: 1).fill()
             }
             if index < zones.count - 1 {
-                NSColor.labelColor.withAlphaComponent(0.22).setFill()
+                color.setFill()
                 NSRect(x: 16, y: rowY - 11 - (expandedIndex == index ? extraHeight : 0), width: max(0, bounds.width - 33), height: 1).fill()
             }
         }
-
-        drawFooter()
+        drawFooterDividers()
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -643,7 +672,7 @@ final class MenuPopoverContainerView: NSView {
         if fullDrawerHeight == nil { fullDrawerHeight = extraHeight }
         let delta = height - extraHeight
         let top = drawer.frame.maxY
-        for control in subviews where control !== drawer && control.frame.midY >= top {
+        for control in subviews where control !== separators && control !== drawer && control.frame.midY >= top {
             control.frame.origin.y += delta
         }
         extraHeight = height
@@ -684,7 +713,7 @@ final class MenuPopoverContainerView: NSView {
         let delta = height - playlistExtra
         guard delta != 0 else { return }
         let top = playlistArea.frame.maxY
-        for control in subviews where control !== playlistArea && control.frame.midY >= top {
+        for control in subviews where control !== separators && control !== playlistArea && control.frame.midY >= top {
             control.frame.origin.y += delta
         }
         playlistExtra = height
@@ -873,11 +902,10 @@ final class MenuPopoverContainerView: NSView {
         NSGraphicsContext.restoreGraphicsState()
     }
 
-    private func drawFooter() {
-        let dividerColor = NSColor.labelColor.withAlphaComponent(0.22)
+    private func drawFooterDividers() {
         let playlistHeight = showsPlaylistList ? playlistExtra : 0
         let footerHeight = compactFooterHeight + compactFooterBottomInset + playlistHeight
-        dividerColor.setFill()
+        NSColor.separatorColor.setFill()
         if !zones.isEmpty {
             NSRect(x: 14, y: footerHeight, width: max(0, bounds.width - 28), height: 1).fill()
         }
