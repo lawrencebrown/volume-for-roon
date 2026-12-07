@@ -1790,9 +1790,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             setupGuideController = controller
         }
         guard let controller = setupGuideController else { return }
+        controller.menuBarIconIsHidden = { [weak self] in self?.isMenuBarIconHidden ?? false }
+        controller.onDone = { [weak self] in
+            // Let the setup window finish closing before the menu opens.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self?.openMenuFromMenuBar() }
+        }
         controller.model.menuBarImage = makeMenuBarIcon(badged: false)
         if resume { controller.model.resume() }
         controller.show()
+    }
+
+    // The MenuBarExtra's button, found in the status bar window AppKit made for it.
+    @MainActor private var statusItemButton: NSStatusBarButton? {
+        for window in NSApp.windows where window.className.contains("NSStatusBarWindow") {
+            if let button = Self.findStatusButton(in: window.contentView) { return button }
+        }
+        return nil
+    }
+
+    private static func findStatusButton(in view: NSView?) -> NSStatusBarButton? {
+        guard let view else { return nil }
+        if let button = view as? NSStatusBarButton { return button }
+        for subview in view.subviews {
+            if let button = findStatusButton(in: subview) { return button }
+        }
+        return nil
+    }
+
+    // Menu bar managers such as Ice and Bartender hide items by moving them off every screen.
+    @MainActor var isMenuBarIconHidden: Bool {
+        guard let window = statusItemButton?.window else { return false }
+        return !NSScreen.screens.contains { $0.frame.intersects(window.frame) }
+    }
+
+    @MainActor func openMenuFromMenuBar() {
+        guard !isMenuBarIconHidden else { return }
+        statusItemButton?.performClick(nil)
     }
 
     private var menuNoticeActions: MenuNoticeActions {

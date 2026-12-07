@@ -476,6 +476,7 @@ enum JourneyExport {
              { $0.step = .enable; $0.confirmation = .connected }, false),
             ("A4-zone", { $0.enableInRoon() }, { $0.step = .zone; $0.zoneID = living }, false),
             ("A5-done", { $0.setUpAlready() }, { $0.step = .done }, false),
+            ("A5b-done-icon-hidden", { $0.setUpAlready() }, { $0.step = .done; $0.isMenuBarIconHidden = true }, false),
             ("B1-menu-find", { _ in }, nil, false),
             ("B1b-menu-searching", { $0.discoveryStarted = true; $0.unpairedSince = Date() }, nil, false),
             ("B1c-menu-not-found", { $0.discoveryStarted = true; $0.searchTimedOut = true }, nil, false),

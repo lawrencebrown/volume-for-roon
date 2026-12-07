@@ -106,6 +106,8 @@ final class SetupGuideModel: ObservableObject {
     @Published private(set) var isSaving = false
     @Published private(set) var problem: String?
     @Published var menuBarImage: NSImage?
+    // A full menu bar, or an app such as Ice or Bartender, can hide the icon.
+    @Published var isMenuBarIconHidden = false
 
     // The simulator's picture export sets states directly, without timers.
     var advancesAutomatically = true
@@ -247,6 +249,9 @@ final class SetupGuideWindowController: NSWindowController, NSWindowDelegate {
     static let contentSize = NSSize(width: 540, height: 500)
     let model = SetupGuideModel()
     var onClose: (() -> Void)?
+    // Runs after Done, once the window has closed.
+    var onDone: (() -> Void)?
+    var menuBarIconIsHidden: (() -> Bool)?
     private var timer: Timer?
 
     convenience init() {
@@ -265,7 +270,10 @@ final class SetupGuideWindowController: NSWindowController, NSWindowDelegate {
         window.delegate = self
         window.contentView = NSHostingView(rootView: SetupGuideView(model: model))
         window.center()
-        model.onFinish = { [weak self] in self?.window?.close() }
+        model.onFinish = { [weak self] in
+            self?.window?.close()
+            self?.onDone?()
+        }
         model.onStatusChange = { [weak self] in self?.refresh() }
     }
 
@@ -285,6 +293,7 @@ final class SetupGuideWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func refresh() {
+        model.isMenuBarIconHidden = menuBarIconIsHidden?() ?? false
         Task {
             let status = await RoonLink.status()
             model.update(status.map(RoonStatusSnapshot.init))
@@ -385,7 +394,7 @@ struct SetupGuideView: View {
         StepLayout(
             symbol: "puzzlepiece.extension",
             title: "Turn it on in Roon",
-            message: "In Roon, open Settings → Extensions and click Enable next to Volume for Roon."
+            message: "In Roon, open Settings → Extensions and click Enable next to Volume for Roon. It looks like this:"
         ) {
             RoonExtensionsIllustration()
             if model.confirmation == .connected {
@@ -416,7 +425,9 @@ struct SetupGuideView: View {
 
     private var done: some View {
         StepLayout(symbol: "checkmark.circle.fill", tint: .green, title: "You’re all set",
-                   message: "Click the R in your menu bar to change volume, start a playlist or search your library.") {
+                   message: model.isMenuBarIconHidden
+                       ? "Volume for Roon lives in your menu bar, but the menu bar is hiding it. It may be full, or an app such as Ice or Bartender may have tucked it away. Move the R into view to use it."
+                       : "Click the R in your menu bar to change volume, start a playlist or search your library. It opens when you click Done.") {
             MenuBarIllustration(image: model.menuBarImage)
             GroupedRows {
                 Toggle(isOn: $model.openAtLogin) {
@@ -715,13 +726,21 @@ private struct RoonExtensionsIllustration: View {
                     Text("Version \(appVersion)").font(.caption).foregroundStyle(.white.opacity(0.55))
                 }
                 Spacer(minLength: 0)
+                // Drawn flat, with a pointer on it, so it reads as a picture of Roon
+                // rather than a button in this window.
                 Text("Enable")
                     .font(.callout.weight(.semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.white.opacity(0.9))
                     .padding(.horizontal, 14)
                     .padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color(red: 0.29, green: 0.36, blue: 0.95)))
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.yellow, lineWidth: 2).padding(-3))
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color(red: 0.29, green: 0.36, blue: 0.95).opacity(0.75)))
+                    .overlay(alignment: .bottomTrailing) {
+                        Image(systemName: "cursorarrow")
+                            .font(.system(size: 17))
+                            .foregroundStyle(.black)
+                            .background(Image(systemName: "cursorarrow").font(.system(size: 19)).foregroundStyle(.white))
+                            .offset(x: 6, y: 12)
+                    }
             }
             .padding(.horizontal, 14)
             .padding(.top, 2)

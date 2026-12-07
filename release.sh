@@ -72,9 +72,8 @@ if [[ -n "${NOTARY_PROFILE:-}" ]]; then
     spctl --assess --type execute --verbose "$app"
     suffix=
 fi
-ln -s /Applications "$stage/Applications"
 image="VolumeForRoon-$version$suffix.dmg"
-hdiutil create -quiet -volname 'Volume for Roon' -srcfolder "$stage" -format UDZO "$work/$image"
+bash packaging/make-dmg.sh "$stage" "$work/$image"
 codesign --sign "$identity" "$work/$image"
 if [[ -n "${NOTARY_PROFILE:-}" ]]; then
     notarize "$work/$image" "$work/$image"
