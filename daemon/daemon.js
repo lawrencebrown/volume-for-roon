@@ -12,6 +12,7 @@ const RoonApiBrowse = require('node-roon-api-browse');
 const { connectedCoreCount, roonNotFound } = require('./lib/discovery');
 const { isAuthorizedRequest } = require('./lib/local-api');
 const { numberOrNull, relativeVolumeChange, volumeOutputs, eachOutput } = require('./lib/volume');
+const { plainBrowseText } = require('./lib/browse-text');
 const { transferredZoneKeys, zoneKey } = require('./lib/zone-transfers');
 
 const VERSION = require('./package.json').version;
@@ -712,9 +713,9 @@ function searchLibrary(query) {
         .filter(({ item }) => item?.title && item.item_key && !(title === 'Artists' && /^0 /.test(item.subtitle || '')))
         .slice(0, limit)
         .map(({ item, index }) => ({
-          title: item.title,
+          title: plainBrowseText(item.title),
           // Tracks list every performer; the first is enough here.
-          subtitle: title === 'Tracks' ? (item.subtitle || '').split(', ')[0] : item.subtitle || '',
+          subtitle: title === 'Tracks' ? plainBrowseText(item.subtitle).split(', ')[0] : plainBrowseText(item.subtitle),
           image_key: item.image_key || null,
           index,
         }));
@@ -765,7 +766,7 @@ function playSearchResult({ query, section, index, title, zoneIdentifier = null 
     const list = await browseLevel({ hierarchy: 'search', item_key: category.item_key, zone_or_output_id: zoneOrOutputId });
     const page = await loadBrowsePage('search', index, 1, list.list?.level);
     const item = page.items?.[0];
-    if (!item?.item_key || item.title !== title) throw new Error(`"${title}" is no longer in the search results`);
+    if (!item?.item_key || plainBrowseText(item.title) !== title) throw new Error(`"${title}" is no longer in the search results`);
     const played = await playBrowseItem('search', item, zoneOrOutputId);
     console.log(`[search] played ${section.toLowerCase()} item; Roon answered "${played.action}"`);
     return { title, section, zone: zoneName, message: played.message || '' };

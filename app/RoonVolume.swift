@@ -550,6 +550,20 @@ final class SearchResultButton: PlaylistMenuButton {
             NSColor.labelColor.withAlphaComponent(0.08).setFill()
             clip.fill()
         }
+        // While the row is highlighted, by the pointer or the arrow keys, show
+        // what a click does: play, or shuffle for an artist.
+        if isPointerHighlighted || isHighlighted {
+            NSColor.black.withAlphaComponent(0.45).setFill()
+            clip.fill()
+            let isArtist = searchResult?.section == "Artists"
+            let configuration = NSImage.SymbolConfiguration(pointSize: isArtist ? 9 : 8, weight: .bold)
+            if let icon = tintedSymbol(isArtist ? "shuffle" : "play.fill", configuration: configuration, color: .white) {
+                icon.draw(in: NSRect(x: round(imageRect.midX - icon.size.width / 2),
+                                     y: round(imageRect.midY - icon.size.height / 2),
+                                     width: icon.size.width, height: icon.size.height),
+                          from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            }
+        }
 
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingTail
@@ -1874,7 +1888,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         compactPlaylistQuery = ""
         resetLibrarySearch()
         isCompactRandomAlbumZoneChoiceVisible = false
-        installEscapeMonitor()
+        installKeyboardMonitor()
         refreshNowPlayingIfNeeded()
         pollStatus()
     }
@@ -1882,8 +1896,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     fileprivate func systemPanelDidDisappear() {
         isSystemPanelVisible = false
         panelScreen = nil
-        if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
-        escapeMonitor = nil
+        if let keyboardMonitor { NSEvent.removeMonitor(keyboardMonitor) }
+        keyboardMonitor = nil
         transferSource = nil
         confirmTarget = nil
         panelRevision += 1
@@ -1979,19 +1993,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         scroll.contentView.scroll(to: NSPoint(x: 0, y: transferScrollOffset))
     }
 
-    private var escapeMonitor: Any?
+    private var keyboardMonitor: Any?
 
-    // Escape closes the menu. While the search field is being edited, its own
-    // handling runs instead: it clears the search first, then closes the menu.
-    private func installEscapeMonitor() {
-        guard escapeMonitor == nil else { return }
-        escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard event.keyCode == 53,
-                  let window = self?.compactPanelContentView?.window, event.window === window,
+    // Works the menu from the keyboard as soon as it opens, like a native menu:
+    // the arrow keys move the highlight through the rows, Return chooses one and
+    // Escape closes the menu. While the playlist search has the keyboard, its own
+    // handling runs instead.
+    private func installKeyboardMonitor() {
+        guard keyboardMonitor == nil else { return }
+        keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, let window = self.compactPanelContentView?.window, event.window === window,
                   !(window.firstResponder is NSTextView) else { return event }
-            window.close()
+            switch event.keyCode {
+            case 53: // Escape
+                window.close()
+            case 125, 126: // Down, Up
+                self.movePanelHighlight(down: event.keyCode == 125)
+            case 36, 76: // Return, Enter
+                guard let row = self.panelKeyboardRows.first(where: \.isPointerHighlighted) else { return event }
+                row.performClick(nil)
+            default:
+                return event
+            }
             return nil
         }
+    }
+
+    // The menu's rows from top to bottom: the output list when it is open, then
+    // Open Roon, Playlists..., Random Album... (or its zone buttons) and Settings...
+    private var panelKeyboardRows: [FooterMenuButton] {
+        guard let container = compactPanelContentView else { return [] }
+        var rows: [FooterMenuButton] = []
+        func collect(_ view: NSView) {
+            for child in view.subviews where !child.isHidden {
+                if let row = child as? FooterMenuButton {
+                    if row.isEnabled, !row.visibleRect.isEmpty { rows.append(row) }
+                } else {
+                    collect(child)
+                }
+            }
+        }
+        collect(container)
+        func origin(_ row: NSView) -> NSPoint { row.convert(row.bounds, to: nil).origin }
+        return rows.sorted {
+            let a = origin($0), b = origin($1)
+            return abs(a.y - b.y) < 1 ? a.x < b.x : a.y > b.y
+        }
+    }
+
+    private func movePanelHighlight(down: Bool) {
+        let rows = panelKeyboardRows
+        guard !rows.isEmpty else { return }
+        let index: Int
+        if let current = rows.firstIndex(where: \.isPointerHighlighted) {
+            index = down ? min(current + 1, rows.count - 1) : max(current - 1, 0)
+        } else {
+            index = down ? 0 : rows.count - 1
+        }
+        rows[index].setPointerInside(true)
+        rows[index].scrollToVisible(rows[index].bounds)
     }
 
     // The screen whose menu bar opened the panel, taken from the click.
@@ -2642,7 +2702,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                     button.title = result.title
                     button.playlistTitle = result.title
                     button.searchResult = result
-                    configurePlaylistRow(button, label: "Play \(result.title)")
+                    let verb = result.section == "Artists" ? "Shuffle" : "Play"
+                    configurePlaylistRow(button, label: "\(verb) \(result.title)")
+                    button.toolTip = result.section == "Artists" ? "Shuffle \(result.title)" : nil
                     if let key = result.imageKey {
                         if let image = SearchArtwork.shared.cachedImage(key) {
                             button.thumbnail = image
