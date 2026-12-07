@@ -1325,7 +1325,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
     @Published var volumeStep = 5.0 { didSet { clearFeedbackIfChanged(oldValue != volumeStep) } }
     @Published var openAtLogin = false { didSet { clearFeedbackIfChanged(oldValue != openAtLogin) } }
     @Published var searchStreaming = false { didSet { clearFeedbackIfChanged(oldValue != searchStreaming) } }
-    @Published var showVolumeNumber = UserDefaults.standard.bool(forKey: showVolumeNumberKey) {
+    @Published var showVolumeNumber = userDefaultBool(showVolumeNumberKey, default: true) {
         didSet { saveAppearance(showVolumeNumber, key: showVolumeNumberKey, previous: oldValue) }
     }
     @Published var showMuteControl = userDefaultBool(showMuteControlKey, default: true) {
@@ -1621,7 +1621,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     var compactStatusAnimationTimer: Timer?
     var compactStatusAnimationTick = 0
     var isPendingStatusPollScheduled = false
-    var showVolumeNumber = UserDefaults.standard.bool(forKey: showVolumeNumberKey)
+    var showVolumeNumber = userDefaultBool(showVolumeNumberKey, default: true)
     var showMuteControl = userDefaultBool(showMuteControlKey, default: true)
     var pollTimer: Timer?
     var isPolling = false
@@ -2075,7 +2075,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     }
 
     @objc private func appearanceChanged() {
-        showVolumeNumber = UserDefaults.standard.bool(forKey: showVolumeNumberKey)
+        showVolumeNumber = userDefaultBool(showVolumeNumberKey, default: true)
         showMuteControl = userDefaultBool(showMuteControlKey, default: true)
         clearCompactViewReferences()
         refreshNowPlayingIfNeeded()
