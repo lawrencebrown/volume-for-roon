@@ -661,6 +661,146 @@ async function playPlaylist(name, { zoneIdentifier = null } = {}) {
   return { playlist: playlist.title, action: playedAction.title, result: played.action, message: played.message || '', zone: playbackZoneName };
 }
 
+// Roon keeps one browse position per hierarchy, so search steps run one at a time.
+let searchQueue = Promise.resolve();
+let searchGeneration = 0;
+const SEARCH_SECTIONS = [['Artists', 3], ['Albums', 4], ['Tracks', 5]];
+// Thumbnails show at 22 points, so 2x pixels for Retina displays.
+const SEARCH_THUMBNAIL_SIZE = 44;
+
+function inSearchSession(task) {
+  const run = searchQueue.then(task, task);
+  searchQueue = run.catch(() => {});
+  return run;
+}
+
+function playbackTarget(zoneIdentifier) {
+  const zone = zoneIdentifier ? findZone(zoneIdentifier) : targetZone;
+  const output = zone ? preferredOutput(zone) : targetOutput;
+  return { zoneOrOutputId: output?.output_id || zone?.zone_id || null, zoneName: zone?.display_name || targetZoneName };
+}
+
+async function openSearch(query, zoneOrOutputId) {
+  await browseLevel({ hierarchy: 'search', input: query, pop_all: true, zone_or_output_id: zoneOrOutputId });
+  const root = await loadBrowsePage('search', 0, 20);
+  return root.items || [];
+}
+
+// Returns the first few artists, albums and tracks, or null when a newer
+// search has started in the meantime.
+function searchLibrary(query) {
+  const generation = ++searchGeneration;
+  return inSearchSession(async () => {
+    if (generation !== searchGeneration) return null;
+    const categories = await openSearch(query, playbackTarget().zoneOrOutputId);
+    const sections = [];
+    for (const [title, limit] of SEARCH_SECTIONS) {
+      if (generation !== searchGeneration) return null;
+      const category = categories.find(item => item.title === title && item.item_key);
+      if (!category) continue;
+      const list = await browseLevel({ hierarchy: 'search', item_key: category.item_key });
+      const page = await loadBrowsePage('search', 0, limit + 3, list.list?.level);
+      await browseLevel({ hierarchy: 'search', pop_levels: 1 });
+      const items = (page.items || [])
+        .map((item, index) => ({ item, index }))
+        // Artists from streaming services with nothing to play are noise.
+        .filter(({ item }) => item?.title && item.item_key && !(title === 'Artists' && /^0 /.test(item.subtitle || '')))
+        .slice(0, limit)
+        .map(({ item, index }) => ({
+          title: item.title,
+          // Tracks list every performer; the first is enough here.
+          subtitle: title === 'Tracks' ? (item.subtitle || '').split(', ')[0] : item.subtitle || '',
+          image_key: item.image_key || null,
+          index,
+        }));
+      if (items.length) sections.push({ title, items });
+    }
+    // Start loading the thumbnails now, so most are ready when the app asks.
+    sections.forEach(section => section.items.forEach(item => {
+      if (item.image_key) fetchImage(item.image_key, SEARCH_THUMBNAIL_SIZE).catch(() => {});
+    }));
+    return sections;
+  });
+}
+
+// Follows an item's lists (album, then "Play Album", then "Play Now") until
+// Roon runs an action.
+async function playBrowseItem(hierarchy, item, zoneOrOutputId) {
+  let selected = await browseLevel({ hierarchy, item_key: item.item_key, zone_or_output_id: zoneOrOutputId });
+  for (let depth = 0; selected.action === 'list' && depth < 4; depth += 1) {
+    const actions = await loadBrowseItems(hierarchy, selected.list?.level);
+    const action = pickPlayAction(actions);
+    if (!action) throw new Error(`No play action found for "${item.title}"`);
+    selected = await browseLevel({ hierarchy, item_key: action.item_key, zone_or_output_id: zoneOrOutputId });
+  }
+  if (selected.action === 'list') throw new Error(`No play action found for "${item.title}"`);
+  if (selected.action === 'message' && selected.is_error) throw new Error(selected.message || 'Roon could not play this');
+  return selected;
+}
+
+// Browse keys expire with each new search, so search again and check that the
+// same item is still in the same place before playing it.
+function playSearchResult({ query, section, index, title, zoneIdentifier = null }) {
+  const { zoneOrOutputId, zoneName } = playbackTarget(zoneIdentifier);
+  if (!zoneOrOutputId) return Promise.reject(new Error('Selected zone not found or Roon not connected'));
+  searchGeneration += 1;
+  return inSearchSession(async () => {
+    const categories = await openSearch(query, zoneOrOutputId);
+    const category = categories.find(item => item.title === section && item.item_key);
+    if (!category) throw new Error(`No ${section.toLowerCase()} found for "${query}"`);
+    const list = await browseLevel({ hierarchy: 'search', item_key: category.item_key, zone_or_output_id: zoneOrOutputId });
+    const page = await loadBrowsePage('search', index, 1, list.list?.level);
+    const item = page.items?.[0];
+    if (!item?.item_key || item.title !== title) throw new Error(`"${title}" is no longer in the search results`);
+    const played = await playBrowseItem('search', item, zoneOrOutputId);
+    return { title, section, zone: zoneName, message: played.message || '' };
+  });
+}
+
+// Thumbnails for search results. Image keys name a fixed image, so a cached
+// copy never goes stale.
+const IMAGE_CACHE_LIMIT = 300;
+const IMAGE_FETCH_LIMIT = 8;
+const imageCache = new Map();
+const imageRequests = new Map();
+const imageWaiters = [];
+let imageFetches = 0;
+
+function fetchImage(imageKey, size) {
+  const cacheKey = `${imageKey}@${size}`;
+  const cached = imageCache.get(cacheKey);
+  if (cached) {
+    imageCache.delete(cacheKey);
+    imageCache.set(cacheKey, cached);
+    return Promise.resolve(cached);
+  }
+  if (imageRequests.has(cacheKey)) return imageRequests.get(cacheKey);
+  const request = new Promise(resolve => {
+    if (imageFetches < IMAGE_FETCH_LIMIT) resolve(); else imageWaiters.push(resolve);
+  }).then(() => new Promise((resolve, reject) => {
+    imageFetches += 1;
+    const finish = () => {
+      imageFetches -= 1;
+      imageWaiters.shift()?.();
+    };
+    if (!imageService) {
+      finish();
+      return reject(new Error('Roon image service not connected'));
+    }
+    imageService.get_image(imageKey, { scale: 'fill', width: size, height: size, format: 'image/jpeg' },
+      (err, contentType, body) => {
+        finish();
+        if (err || !body) return reject(new Error('Failed to fetch image'));
+        const image = { contentType: contentType || 'image/jpeg', body };
+        imageCache.set(cacheKey, image);
+        while (imageCache.size > IMAGE_CACHE_LIMIT) imageCache.delete(imageCache.keys().next().value);
+        resolve(image);
+      });
+  })).finally(() => imageRequests.delete(cacheKey));
+  imageRequests.set(cacheKey, request);
+  return request;
+}
+
 async function playRandomAlbum({ zoneIdentifier = null } = {}) {
   const playbackZone = zoneIdentifier ? findZone(zoneIdentifier) : targetZone;
   const playbackOutput = playbackZone ? preferredOutput(playbackZone) : targetOutput;
@@ -788,6 +928,19 @@ const server = http.createServer((req, res) => {
     }).catch(err => respond(res, 503, { error: err.message }));
   }
 
+  if (req.method === 'POST' && url === '/play-search-result') {
+    return readBody(req, (err, body) => {
+      if (err || typeof body?.query !== 'string' || typeof body?.section !== 'string'
+          || typeof body?.title !== 'string' || !Number.isInteger(body?.index) || body.index < 0) {
+        return respond(res, 400, { error: 'Expected query, section, index and title' });
+      }
+      const zoneIdentifier = typeof body.zone === 'string' ? body.zone : null;
+      playSearchResult({ ...body, zoneIdentifier })
+        .then(result => respond(res, 200, result))
+        .catch(error => respond(res, 503, { error: error.message }));
+    });
+  }
+
   if (req.method === 'POST' && url === '/play-random-album') {
     const zoneIdentifier = new URL(req.url, 'http://localhost').searchParams.get('zone');
     return playRandomAlbum({ zoneIdentifier }).then(result => {
@@ -855,6 +1008,28 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method !== 'GET') return respond(res, 405, { error: 'Method not allowed' });
+
+  if (url === '/search') {
+    const query = (new URL(req.url, 'http://localhost').searchParams.get('q') || '').trim();
+    if (query.length < 2 || query.length > 100) return respond(res, 400, { error: 'Search needs 2 to 100 characters' });
+    return searchLibrary(query).then(sections => {
+      respond(res, 200, sections ? { query, sections } : { query, superseded: true });
+    }).catch(err => respond(res, 503, { error: err.message }));
+  }
+
+  const imageMatch = url.match(/^\/image\/([A-Za-z0-9]+)$/);
+  if (imageMatch) {
+    const requested = Number(new URL(req.url, 'http://localhost').searchParams.get('size')) || 64;
+    const size = Math.min(512, Math.max(16, Math.round(requested)));
+    return fetchImage(imageMatch[1], size).then(image => {
+      res.writeHead(200, {
+        'Content-Type': image.contentType,
+        'Content-Length': image.body.length,
+        'Cache-Control': 'public, max-age=31536000, immutable',
+      });
+      res.end(image.body);
+    }).catch(err => respond(res, 503, { error: err.message }));
+  }
 
   const zoneArtMatch = url.match(/^\/zone-art\/([^/]+)$/);
   if (zoneArtMatch) {

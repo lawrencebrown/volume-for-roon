@@ -11,7 +11,8 @@ private let hiddenCompactZoneIDsKey = "HiddenCompactZoneIDs"
 private let compactZoneHideThreshold = 10 * 60
 private let appearanceChangedNotification = Notification.Name("RoonVolumeAppearanceChanged")
 private let compactPlaylistRowHeight: CGFloat = 28
-private let compactPlaylistViewportHeight: CGFloat = compactPlaylistRowHeight * 4
+private let compactPlaylistViewportHeight: CGFloat = compactPlaylistRowHeight * 6
+private let compactPlaylistHeaderHeight: CGFloat = 22
 private let compactPlaylistSearchHeight: CGFloat = 38
 private let compactPlaylistAreaHeight: CGFloat = compactPlaylistSearchHeight + compactPlaylistViewportHeight
 private let compactFooterRowHeight: CGFloat = 32
@@ -21,7 +22,7 @@ private let compactFooterBottomInset: CGFloat = 1
 private let daemonSession: URLSession = {
     let cfg = URLSessionConfiguration.default
     cfg.timeoutIntervalForRequest = 2
-    cfg.timeoutIntervalForResource = 2
+    cfg.timeoutIntervalForResource = 15
     return URLSession(configuration: cfg)
 }()
 
@@ -32,10 +33,12 @@ func encodedURLComponent(_ value: String) -> String {
     return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
 }
 
-func daemonRequest(_ path: String, method: String = "GET", body: [String: Any]? = nil) async -> [String: Any]? {
+func daemonRequest(_ path: String, method: String = "GET", body: [String: Any]? = nil,
+                   timeout: TimeInterval = 2) async -> [String: Any]? {
     guard let url = URL(string: "\(daemonBaseURL)\(path)") else { return nil }
     var request = URLRequest(url: url)
     request.httpMethod = method
+    request.timeoutInterval = timeout
 
     if let token = try? String(contentsOfFile: daemonTokenPath, encoding: .utf8)
         .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -488,13 +491,121 @@ final class OutputMenuButton: FooterMenuButton {
     }
 }
 
-final class PlaylistMenuButton: FooterMenuButton {
+struct LibrarySearchResult {
+    let section: String
+    let index: Int
+    let title: String
+    let subtitle: String
+    let imageKey: String?
+
+    var choiceKey: String { "result:\(section)#\(index)" }
+}
+
+class PlaylistMenuButton: FooterMenuButton {
     var playlistTitle = ""
+    var searchResult: LibrarySearchResult?
 }
 
 final class PlaylistZoneButton: FooterMenuButton {
     var playlistTitle = ""
+    var searchResult: LibrarySearchResult?
     var zoneIdentifier = ""
+}
+
+// A library search result: a thumbnail, then the title and a dimmer subtitle.
+final class SearchResultButton: PlaylistMenuButton {
+    var thumbnail: NSImage? {
+        didSet { needsDisplay = true }
+    }
+
+    override func drawRowContent() {
+        let side: CGFloat = 22
+        let imageRect = NSRect(x: 15, y: round((bounds.height - side) / 2), width: side, height: side)
+        let radius = searchResult?.section == "Artists" ? side / 2 : 4
+        let clip = NSBezierPath(roundedRect: imageRect, xRadius: radius, yRadius: radius)
+        if let thumbnail {
+            NSGraphicsContext.saveGraphicsState()
+            clip.addClip()
+            thumbnail.draw(in: imageRect, from: .zero, operation: .sourceOver, fraction: 1,
+                           respectFlipped: true, hints: nil)
+            NSGraphicsContext.restoreGraphicsState()
+        } else {
+            NSColor.labelColor.withAlphaComponent(0.08).setFill()
+            clip.fill()
+        }
+
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        let text = NSMutableAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: textSize),
+            .foregroundColor: NSColor.labelColor,
+        ])
+        if let subtitle = searchResult?.subtitle, !subtitle.isEmpty {
+            text.append(NSAttributedString(string: "  " + subtitle, attributes: [
+                .font: NSFont.systemFont(ofSize: 11),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]))
+        }
+        text.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: text.length))
+        let textX = imageRect.maxX + 8
+        text.draw(with: NSRect(x: textX, y: textOriginY, width: bounds.width - textX - 15, height: 18),
+                  options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
+}
+
+// A small heading above each group of results. It is a disabled row, so the
+// arrow keys skip it and it fades at the scrolled edges like the rows.
+final class SearchSectionHeader: FooterMenuButton {
+    override func drawRowContent() {
+        (title as NSString).draw(at: NSPoint(x: 15, y: 5), withAttributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ])
+    }
+}
+
+// Search thumbnails, kept in memory here and on disk by the shared URL cache;
+// the daemon marks each image as never changing.
+// Used from the main thread only.
+final class SearchArtwork {
+    static let shared = SearchArtwork()
+    private let images = NSCache<NSString, NSImage>()
+    private var waiting: [String: [(NSImage) -> Void]] = [:]
+    private let session: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = 5
+        configuration.urlCache = .shared
+        return URLSession(configuration: configuration)
+    }()
+    static let pixelSize = 44
+
+    func cachedImage(_ key: String) -> NSImage? {
+        images.object(forKey: key as NSString)
+    }
+
+    func load(_ key: String, completion: @escaping (NSImage) -> Void) {
+        if let image = cachedImage(key) { return completion(image) }
+        if waiting[key] != nil {
+            waiting[key]?.append(completion)
+            return
+        }
+        waiting[key] = [completion]
+        Task { @MainActor in
+            var image: NSImage?
+            // One retry covers a request that raced the daemon's own prefetch.
+            for attempt in 0..<2 where image == nil {
+                if attempt > 0 { try? await Task.sleep(nanoseconds: 400_000_000) }
+                guard let url = URL(string: "\(daemonBaseURL)/image/\(key)?size=\(Self.pixelSize)"),
+                      let (data, response) = try? await session.data(from: url),
+                      (response as? HTTPURLResponse)?.statusCode == 200 else { continue }
+                image = NSImage(data: data)
+            }
+            let completions = waiting.removeValue(forKey: key) ?? []
+            guard let image else { return }
+            images.setObject(image, forKey: key as NSString)
+            completions.forEach { $0(image) }
+        }
+    }
 }
 
 final class RandomAlbumZoneButton: FooterMenuButton {
@@ -1449,6 +1560,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     private var isStartingPlayback = false
     var compactPlaylistScrollOffset: CGFloat = 0
     var compactPlaylistQuery = ""
+    private var librarySearchQuery = ""
+    private var librarySearchSections: [(title: String, items: [LibrarySearchResult])] = []
+    private var isSearchingLibrary = false
+    private var librarySearchFailed = false
+    private var librarySearchTask: Task<Void, Never>?
     private weak var compactPlaylistScrollView: PlaylistScrollView?
     var isCompactRandomAlbumZoneChoiceVisible = false
     var hiddenCompactZoneIDs = Set(UserDefaults.standard.stringArray(forKey: hiddenCompactZoneIDsKey) ?? [])
@@ -1739,6 +1855,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         compactPlaylistZoneChoiceTitle = nil
         compactPlaylistScrollOffset = 0
         compactPlaylistQuery = ""
+        resetLibrarySearch()
         isCompactRandomAlbumZoneChoiceVisible = false
         installEscapeMonitor()
         refreshNowPlayingIfNeeded()
@@ -2264,6 +2381,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         compactPlaylistZoneChoiceTitle = nil
         compactPlaylistScrollOffset = 0
         compactPlaylistQuery = ""
+        resetLibrarySearch()
         isCompactRandomAlbumZoneChoiceVisible = false
         if isCompactPlaylistListExpanded, compactPlaylists.isEmpty {
             isLoadingCompactPlaylists = true
@@ -2364,69 +2482,165 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         compactPlaylistQuery = sender.stringValue
         compactPlaylistZoneChoiceTitle = nil
         compactPlaylistScrollOffset = 0
+        scheduleLibrarySearch()
         if let scrollView = compactPlaylistScrollView { fillPlaylistRows(in: scrollView) }
+    }
+
+    private var trimmedPlaylistQuery: String {
+        compactPlaylistQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func resetLibrarySearch() {
+        librarySearchTask?.cancel()
+        librarySearchTask = nil
+        librarySearchQuery = ""
+        librarySearchSections = []
+        isSearchingLibrary = false
+        librarySearchFailed = false
+    }
+
+    // Searches the library a moment after typing stops. Earlier results stay
+    // on screen until the new ones arrive, so the list does not flicker.
+    private func scheduleLibrarySearch() {
+        librarySearchTask?.cancel()
+        let query = trimmedPlaylistQuery
+        guard query.count >= 2 else {
+            resetLibrarySearch()
+            return
+        }
+        isSearchingLibrary = true
+        librarySearchFailed = false
+        librarySearchTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            let response = await daemonRequest("/search?q=\(encodedURLComponent(query))", timeout: 10)
+            guard !Task.isCancelled, query == self.trimmedPlaylistQuery,
+                  response?["superseded"] as? Bool != true else { return }
+            self.isSearchingLibrary = false
+            guard let response, response["error"] == nil else {
+                self.librarySearchFailed = true
+                self.librarySearchSections = []
+                self.refreshPlaylistRows()
+                return
+            }
+            self.librarySearchQuery = query
+            self.librarySearchSections = (response["sections"] as? [[String: Any]] ?? []).compactMap { section in
+                guard let title = section["title"] as? String else { return nil }
+                let items = (section["items"] as? [[String: Any]] ?? []).compactMap { item -> LibrarySearchResult? in
+                    guard let itemTitle = item["title"] as? String, let index = item["index"] as? Int else { return nil }
+                    return LibrarySearchResult(section: title, index: index, title: itemTitle,
+                                               subtitle: item["subtitle"] as? String ?? "",
+                                               imageKey: item["image_key"] as? String)
+                }
+                return items.isEmpty ? nil : (title, items)
+            }
+            self.refreshPlaylistRows()
+        }
+    }
+
+    private func refreshPlaylistRows() {
+        guard let scrollView = compactPlaylistScrollView else { return }
+        compactPlaylistScrollOffset = scrollView.contentView.bounds.minY
+        fillPlaylistRows(in: scrollView)
+    }
+
+    private enum PlaylistRow {
+        case playlist(String)
+        case result(LibrarySearchResult)
+        case header(String)
+        case message(String)
+    }
+
+    private var playlistRows: [PlaylistRow] {
+        if isLoadingCompactPlaylists && compactPlaylists.isEmpty { return [.message("Loading playlists...")] }
+        if compactPlaylistLoadFailed && compactPlaylists.isEmpty && trimmedPlaylistQuery.isEmpty {
+            return [.message("Playlists unavailable")]
+        }
+        let matches = filteredCompactPlaylists
+        guard !trimmedPlaylistQuery.isEmpty else {
+            return matches.isEmpty ? [.message("No playlists")] : matches.map(PlaylistRow.playlist)
+        }
+
+        var rows: [PlaylistRow] = []
+        if !matches.isEmpty {
+            rows.append(.header("Playlists"))
+            rows += matches.map(PlaylistRow.playlist)
+        }
+        guard trimmedPlaylistQuery.count >= 2 else {
+            return rows.isEmpty ? [.message("No matching playlists")] : rows
+        }
+        for section in librarySearchSections {
+            rows.append(.header(section.title))
+            rows += section.items.map(PlaylistRow.result)
+        }
+        if librarySearchSections.isEmpty {
+            if isSearchingLibrary {
+                rows.append(.message("Searching library..."))
+            } else if librarySearchFailed {
+                rows.append(.message("Library search unavailable"))
+            } else if rows.isEmpty {
+                rows.append(.message("No results"))
+            }
+        }
+        return rows
     }
 
     private func fillPlaylistRows(in scrollView: PlaylistScrollView) {
         let width = scrollView.frame.width
-        let matches = filteredCompactPlaylists
-        scrollView.hasVerticalScroller = matches.count > 4
-
-        let rowTitles: [String]
-        let rowsAreEnabled: Bool
-        if isLoadingCompactPlaylists && compactPlaylists.isEmpty {
-            rowTitles = ["Loading playlists..."]
-            rowsAreEnabled = false
-        } else if compactPlaylistLoadFailed && compactPlaylists.isEmpty {
-            rowTitles = ["Playlists unavailable"]
-            rowsAreEnabled = false
-        } else if compactPlaylists.isEmpty {
-            rowTitles = ["No playlists"]
-            rowsAreEnabled = false
-        } else if matches.isEmpty {
-            rowTitles = ["No matching playlists"]
-            rowsAreEnabled = false
-        } else {
-            rowTitles = matches
-            rowsAreEnabled = true
-        }
-
-        let documentHeight = max(compactPlaylistViewportHeight, CGFloat(rowTitles.count) * compactPlaylistRowHeight)
-        let documentView = FlippedPlaylistView(frame: NSRect(x: 0, y: 0, width: width, height: documentHeight))
-        for (index, title) in rowTitles.enumerated() {
-            if rowsAreEnabled,
-               title == compactPlaylistZoneChoiceTitle,
-               choosablePlayingZones.count > 1 {
-                documentView.addSubview(
-                    makePlaylistZoneChoiceRow(
-                        playlistTitle: title,
-                        zones: playingZones,
-                        index: index,
-                        width: width
-                    )
-                )
+        let rows = playlistRows
+        let showsZoneChoice = choosablePlayingZones.count > 1
+        let documentView = FlippedPlaylistView(frame: NSRect(x: 0, y: 0, width: width, height: 0))
+        var y: CGFloat = 0
+        for row in rows {
+            switch row {
+            case .header(let title):
+                let header = SearchSectionHeader(frame: NSRect(x: 0, y: y, width: width, height: compactPlaylistHeaderHeight))
+                header.title = title
+                header.isEnabled = false
+                header.setAccessibilityRole(.staticText)
+                documentView.addSubview(header)
+                y += compactPlaylistHeaderHeight
                 continue
+            case .message(let text):
+                let button = PlaylistMenuButton(frame: NSRect(x: 0, y: y, width: width, height: compactPlaylistRowHeight))
+                button.title = text
+                button.textOriginY = 5
+                button.isEnabled = false
+                documentView.addSubview(button)
+            case .playlist(let title):
+                if showsZoneChoice, title == compactPlaylistZoneChoiceTitle {
+                    documentView.addSubview(makePlaylistZoneChoiceRow(playlistTitle: title, result: nil, y: y, width: width))
+                } else {
+                    let button = PlaylistMenuButton(frame: NSRect(x: 0, y: y, width: width, height: compactPlaylistRowHeight))
+                    button.title = title
+                    button.playlistTitle = title
+                    configurePlaylistRow(button, label: "Play \(title)")
+                    documentView.addSubview(button)
+                }
+            case .result(let result):
+                if showsZoneChoice, result.choiceKey == compactPlaylistZoneChoiceTitle {
+                    documentView.addSubview(makePlaylistZoneChoiceRow(playlistTitle: result.title, result: result, y: y, width: width))
+                } else {
+                    let button = SearchResultButton(frame: NSRect(x: 0, y: y, width: width, height: compactPlaylistRowHeight))
+                    button.title = result.title
+                    button.playlistTitle = result.title
+                    button.searchResult = result
+                    configurePlaylistRow(button, label: "Play \(result.title)")
+                    if let key = result.imageKey {
+                        if let image = SearchArtwork.shared.cachedImage(key) {
+                            button.thumbnail = image
+                        } else {
+                            SearchArtwork.shared.load(key) { [weak button] image in button?.thumbnail = image }
+                        }
+                    }
+                    documentView.addSubview(button)
+                }
             }
-            let button = PlaylistMenuButton(
-                frame: NSRect(
-                    x: 0,
-                    y: CGFloat(index) * compactPlaylistRowHeight,
-                    width: width,
-                    height: compactPlaylistRowHeight
-                )
-            )
-            button.title = title
-            button.playlistTitle = title
-            button.textOriginY = 5
-            button.hoverInsetY = 2
-            button.isEnabled = rowsAreEnabled
-            if rowsAreEnabled {
-                button.target = self
-                button.action = #selector(compactPlaylistClicked(_:))
-                button.setAccessibilityLabel("Play \(title)")
-            }
-            documentView.addSubview(button)
+            y += compactPlaylistRowHeight
         }
+        let documentHeight = max(compactPlaylistViewportHeight, y)
+        documentView.frame.size.height = documentHeight
+        scrollView.hasVerticalScroller = y > compactPlaylistViewportHeight
         scrollView.documentView = documentView
         let maxOffset = max(0, documentHeight - compactPlaylistViewportHeight)
         scrollView.contentView.scroll(to: NSPoint(x: 0, y: min(compactPlaylistScrollOffset, maxOffset)))
@@ -2444,20 +2658,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         }
     }
 
+    private func configurePlaylistRow(_ button: PlaylistMenuButton, label: String) {
+        button.textOriginY = 5
+        button.hoverInsetY = 2
+        button.target = self
+        button.action = #selector(compactPlaylistClicked(_:))
+        button.setAccessibilityLabel(label)
+    }
+
     private func makePlaylistZoneChoiceRow(
         playlistTitle: String,
-        zones: [RoonZoneSnapshot],
-        index: Int,
+        result: LibrarySearchResult?,
+        y: CGFloat,
         width: CGFloat
     ) -> NSView {
-        let row = NSView(
-            frame: NSRect(
-                x: 0,
-                y: CGFloat(index) * compactPlaylistRowHeight,
-                width: width,
-                height: compactPlaylistRowHeight
-            )
-        )
+        let zones = playingZones
+        let row = NSView(frame: NSRect(x: 0, y: y, width: width, height: compactPlaylistRowHeight))
         let gap: CGFloat = 5
         let horizontalInset: CGFloat = 5
         let buttonWidth = (width - horizontalInset * 2 - gap * CGFloat(zones.count - 1)) / CGFloat(zones.count)
@@ -2474,6 +2690,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             )
             button.title = zoneName
             button.playlistTitle = playlistTitle
+            button.searchResult = result
             button.zoneIdentifier = identifier
             button.textOriginY = 5
             button.textSize = 11
@@ -2578,19 +2795,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
 
         let activeZones = choosablePlayingZones
         if activeZones.count > 1 {
-            compactPlaylistZoneChoiceTitle = playlistTitle
+            compactPlaylistZoneChoiceTitle = sender.searchResult?.choiceKey ?? playlistTitle
             rebuildCompactPopoverContent()
             return
         }
         let identifier = activeZones.first?.identifier ?? controlledZone?.identifier
-        startCompactPlaylist(playlistTitle, on: identifier, sender: sender)
+        startCompactPlaylist(playlistTitle, result: sender.searchResult, on: identifier, sender: sender)
     }
 
     @objc private func compactPlaylistZoneClicked(_ sender: PlaylistZoneButton) {
-        startCompactPlaylist(sender.playlistTitle, on: sender.zoneIdentifier, sender: sender)
+        startCompactPlaylist(sender.playlistTitle, result: sender.searchResult, on: sender.zoneIdentifier, sender: sender)
     }
 
-    private func startCompactPlaylist(_ playlistTitle: String, on zoneIdentifier: String?, sender: FooterMenuButton) {
+    private func startCompactPlaylist(_ playlistTitle: String, result: LibrarySearchResult?,
+                                      on zoneIdentifier: String?, sender: FooterMenuButton) {
         guard !isStartingPlayback else { return }
         isStartingPlayback = true
         sender.isBusy = true
@@ -2601,8 +2819,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             let encodedZone = encodedURLComponent(zoneIdentifier)
             path += "?zone=\(encodedZone)"
         }
+        let query = librarySearchQuery
         Task { @MainActor in
-            let response = await daemonRequest(path, method: "POST")
+            let response: [String: Any]?
+            if let result {
+                // Search results are found again by the daemon, so this can take a second.
+                var body: [String: Any] = ["query": query, "section": result.section,
+                                           "index": result.index, "title": result.title]
+                if let zoneIdentifier { body["zone"] = zoneIdentifier }
+                response = await daemonRequest("/play-search-result", method: "POST", body: body, timeout: 10)
+            } else {
+                response = await daemonRequest(path, method: "POST")
+            }
             self.isStartingPlayback = false
             sender.isBusy = false
             // Rebuild only to close the zone choice; otherwise the row stays as it is.
