@@ -247,28 +247,36 @@ final class SetupGuideModel: ObservableObject {
 @MainActor
 final class SetupGuideWindowController: NSWindowController, NSWindowDelegate {
     static let contentSize = NSSize(width: 540, height: 500)
-    let model = SetupGuideModel()
+    let model: SetupGuideModel
     var onClose: (() -> Void)?
     // Runs after Done, once the window has closed.
     var onDone: (() -> Void)?
     var menuBarIconIsHidden: (() -> Bool)?
     private var timer: Timer?
 
-    convenience init() {
+    // The setup window's frame and title bar. The picture export uses the same
+    // window, so its pictures match the real one.
+    static func makeWindow(model: SetupGuideModel) -> NSWindow {
         let window = NSWindow(
-            contentRect: NSRect(origin: .zero, size: Self.contentSize),
+            contentRect: NSRect(origin: .zero, size: contentSize),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        self.init(window: window)
         window.title = "Set Up Volume for Roon"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
-        window.delegate = self
         window.contentView = NSHostingView(rootView: SetupGuideView(model: model))
+        return window
+    }
+
+    convenience init() {
+        let model = SetupGuideModel()
+        let window = Self.makeWindow(model: model)
+        self.init(window: window, model: model)
+        window.delegate = self
         window.center()
         model.onFinish = { [weak self] in
             self?.window?.close()
@@ -276,6 +284,13 @@ final class SetupGuideWindowController: NSWindowController, NSWindowDelegate {
         }
         model.onStatusChange = { [weak self] in self?.refresh() }
     }
+
+    private init(window: NSWindow, model: SetupGuideModel) {
+        self.model = model
+        super.init(window: window)
+    }
+
+    required init?(coder: NSCoder) { nil }
 
     var isVisible: Bool { window?.isVisible == true }
 

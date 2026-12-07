@@ -456,10 +456,13 @@ enum JourneyExport {
         let model = SetupGuideModel()
         model.advancesAutomatically = false
         model.menuBarImage = menuBarImage
-        let guideHost = NSHostingView(rootView: SetupGuideView(model: model))
-        guideHost.frame = NSRect(origin: .zero, size: SetupGuideWindowController.contentSize)
-        let guideWindow = offscreenWindow(size: SetupGuideWindowController.contentSize)
-        guideWindow.contentView?.addSubview(guideHost)
+        // The real setup window, kept invisible. Saving its frame view includes the
+        // title bar, so each picture is the window at its true size.
+        let guideWindow = SetupGuideWindowController.makeWindow(model: model)
+        guideWindow.alphaValue = 0
+        // Active, as people see it: blue default button, coloured window buttons.
+        NSApp.activate(ignoringOtherApps: true)
+        guideWindow.makeKeyAndOrderFront(nil)
 
         typealias Shot = (name: String, roon: (JourneySimulator) -> Void, guide: ((SetupGuideModel) -> Void)?, completed: Bool)
         let living = JourneySimulator.allZones[0].id
@@ -498,7 +501,8 @@ enum JourneyExport {
                 model.update(RoonStatusSnapshot(status))
                 configure(model)
                 try? await Task.sleep(nanoseconds: 250_000_000)
-                save(guideWindow.contentView!, to: folder.appendingPathComponent("\(shot.name).png"))
+                save(guideWindow.contentView!.superview ?? guideWindow.contentView!,
+                     to: folder.appendingPathComponent("\(shot.name).png"))
             } else {
                 ingest(status)
                 let content = menu()
