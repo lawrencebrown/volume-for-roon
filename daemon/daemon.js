@@ -202,9 +202,6 @@ function zoneSummary(zone) {
     track: nowPlaying?.track || '',
     artist: nowPlaying?.artist || '',
     image_key: nowPlaying?.image_key || null,
-    album: nowPlaying?.album || '',
-    length_seconds: numberOrNull(zone.now_playing?.length),
-    seek_seconds: numberOrNull(zone.now_playing?.seek_position),
     is_next_allowed: !!zone.is_next_allowed,
     is_previous_allowed: !!zone.is_previous_allowed,
     is_default: zoneMatchesSettings(zone),
@@ -217,7 +214,6 @@ function normalizedNowPlaying(nowPlaying) {
   const value = {
     track: nowPlaying.three_line?.line1 || nowPlaying.two_line?.line1 || '',
     artist: nowPlaying.three_line?.line2 || nowPlaying.two_line?.line2 || '',
-    album: nowPlaying.three_line?.line3 || '',
     image_key: nowPlaying.image_key || null,
   };
   return value.track || value.artist || value.image_key ? value : null;
@@ -231,7 +227,6 @@ function rememberNowPlaying(zone) {
   if (previous
       && previous.track === nowPlaying.track
       && previous.artist === nowPlaying.artist
-      && previous.album === nowPlaying.album
       && previous.image_key === nowPlaying.image_key) return;
   lastNowPlayingByZone.set(key, nowPlaying);
   while (lastNowPlayingByZone.size > NOW_PLAYING_CACHE_LIMIT) {
@@ -258,16 +253,6 @@ function upsertZones(zones, trackPlaybackStart = true) {
     }
   });
   refreshTargetZone();
-}
-
-// Roon reports the playing position separately, about once a second.
-function updateSeekPositions(changes) {
-  changes.forEach(change => {
-    const zone = [...availableZones.values()].find(candidate => candidate.zone_id === change.zone_id);
-    if (zone?.now_playing && Number.isFinite(change.seek_position)) {
-      zone.now_playing.seek_position = change.seek_position;
-    }
-  });
 }
 
 function removeZones(zones) {
@@ -440,7 +425,6 @@ const roon = new RoonApi({
         const transferredKeys = transferredZoneKeys(availableZones, changedZones, addedZones, removedZones);
         upsertZones([...changedZones, ...addedZones]);
         removeZones(removedZones);
-        updateSeekPositions(data.zones_seek_changed || []);
         transferredKeys.forEach(key => transferredFromZoneKeys.add(key));
       }
     });

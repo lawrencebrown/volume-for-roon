@@ -14,10 +14,7 @@ struct RoonZoneSnapshot {
     let isMuted: Bool
     let track: String
     let artist: String
-    let album: String
     let imageKey: String?
-    let lengthSeconds: Double?
-    let seekSeconds: Double?
     let isNextAllowed: Bool
     let isPreviousAllowed: Bool
     let isDefault: Bool
@@ -42,10 +39,7 @@ struct RoonZoneSnapshot {
         isMuted = value["is_muted"] as? Bool ?? false
         track = value["track"] as? String ?? ""
         artist = value["artist"] as? String ?? ""
-        album = value["album"] as? String ?? ""
         imageKey = value["image_key"] as? String
-        lengthSeconds = Self.double(value["length_seconds"])
-        seekSeconds = Self.double(value["seek_seconds"])
         isNextAllowed = value["is_next_allowed"] as? Bool ?? false
         isPreviousAllowed = value["is_previous_allowed"] as? Bool ?? false
         isDefault = value["is_default"] as? Bool ?? false
