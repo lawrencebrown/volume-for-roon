@@ -13,6 +13,7 @@ const { connectedCoreCount, roonNotFound } = require('./lib/discovery');
 const { isAuthorizedRequest } = require('./lib/local-api');
 const { numberOrNull, relativeVolumeChange, volumeOutputs, eachOutput } = require('./lib/volume');
 const { plainBrowseText } = require('./lib/browse-text');
+const { searchLibraryIndex } = require('./lib/library-search');
 const { transferredZoneKeys, zoneKey } = require('./lib/zone-transfers');
 
 const VERSION = require('./package.json').version;
@@ -40,6 +41,7 @@ const DEFAULT_SETTINGS = {
   zoneMatchMode: 'exact',
   volumeStep: 5,
   openAtLogin: false,
+  searchStreaming: false,
 };
 
 let settings = loadSettings();
@@ -149,6 +151,7 @@ function normalizeSettings(value) {
     zoneMatchMode: value.zoneMatchMode === 'contains' ? 'contains' : 'exact',
     volumeStep: Math.max(1, Math.min(25, Number(value.volumeStep) || DEFAULT_SETTINGS.volumeStep)),
     openAtLogin: !!value.openAtLogin,
+    searchStreaming: !!value.searchStreaming,
   };
 }
 
@@ -177,6 +180,7 @@ function safeSettings() {
     zoneMatchMode: settings.zoneMatchMode,
     volumeStep: settings.volumeStep,
     openAtLogin: !!settings.openAtLogin,
+    searchStreaming: !!settings.searchStreaming,
     settingsPath: SETTINGS_PATH,
   };
 }
@@ -410,6 +414,8 @@ const roon = new RoonApi({
     transport = core.services.RoonApiTransport;
     imageService = core.services.RoonApiImage;
     browseService = core.services.RoonApiBrowse;
+    libraryIndex = null;
+    setTimeout(() => refreshLibraryIndex().catch(() => {}), 2000);
 
     transport.subscribe_zones(function (cmd, data) {
       if (cmd === 'Subscribed') {
@@ -559,11 +565,12 @@ function browseLevel(opts) {
   });
 }
 
-function loadBrowsePage(hierarchy, offset, count, level) {
+function loadBrowsePage(hierarchy, offset, count, level, sessionKey) {
   return new Promise((resolve, reject) => {
     if (!browseService) return reject(new Error('Roon browse service not connected'));
     const opts = { hierarchy, offset, count };
     if (level !== undefined) opts.level = level;
+    if (sessionKey) opts.multi_session_key = sessionKey;
     browseService.load(opts, (err, body) => {
       if (err) return reject(new Error(`Roon load error: ${err}`));
       resolve(body || {});
@@ -571,12 +578,12 @@ function loadBrowsePage(hierarchy, offset, count, level) {
   });
 }
 
-async function loadBrowseItems(hierarchy, level) {
-  const first = await loadBrowsePage(hierarchy, 0, 100, level);
+async function loadBrowseItems(hierarchy, level, sessionKey) {
+  const first = await loadBrowsePage(hierarchy, 0, 100, level, sessionKey);
   const items = [...(first.items || [])];
   const total = first.list?.count ?? items.length;
   for (let offset = items.length; offset < total; offset += 100) {
-    const page = await loadBrowsePage(hierarchy, offset, 100, level);
+    const page = await loadBrowsePage(hierarchy, offset, 100, level, sessionKey);
     items.push(...(page.items || []));
   }
   return items.filter(item => item && item.title && item.item_key);
@@ -692,9 +699,9 @@ async function openSearch(query, zoneOrOutputId) {
   }
 }
 
-// Returns the first few artists, albums and tracks, or null when a newer
-// search has started in the meantime.
-function searchLibrary(query) {
+// Roon's own search, which also covers linked streaming services. Returns the
+// first few artists, albums and tracks, or null when a newer search has started.
+function searchRoon(query) {
   const generation = ++searchGeneration;
   return inSearchSession(async () => {
     if (generation !== searchGeneration) return null;
@@ -719,7 +726,7 @@ function searchLibrary(query) {
           image_key: item.image_key || null,
           index,
         }));
-      if (items.length) sections.push({ title, items });
+      if (items.length) sections.push({ title, source: 'search', items });
     }
     // Start loading the thumbnails now, so most are ready when the app asks.
     sections.forEach(section => section.items.forEach(item => {
@@ -732,15 +739,16 @@ function searchLibrary(query) {
 // Follows an item's lists until Roon runs an action. A search result opens on
 // a single entry first (an album's edition, or the track itself), then a play
 // list such as "Play Album", then the action, such as "Play Now".
-async function playBrowseItem(hierarchy, item, zoneOrOutputId) {
-  let selected = await browseLevel({ hierarchy, item_key: item.item_key, zone_or_output_id: zoneOrOutputId });
+async function playBrowseItem(hierarchy, item, zoneOrOutputId, sessionKey) {
+  const session = sessionKey ? { multi_session_key: sessionKey } : {};
+  let selected = await browseLevel({ hierarchy, item_key: item.item_key, zone_or_output_id: zoneOrOutputId, ...session });
   let ranAction = false;
   for (let depth = 0; selected.action === 'list' && depth < 5; depth += 1) {
-    const items = await loadBrowseItems(hierarchy, selected.list?.level);
+    const items = await loadBrowseItems(hierarchy, selected.list?.level, sessionKey);
     const onlyList = items.length === 1 && /^(list|action_list)$/.test(items[0].hint || '') ? items[0] : null;
     const next = pickPlayAction(items) || onlyList;
     if (!next) throw new Error(`No play action found for "${item.title}"`);
-    selected = await browseLevel({ hierarchy, item_key: next.item_key, zone_or_output_id: zoneOrOutputId });
+    selected = await browseLevel({ hierarchy, item_key: next.item_key, zone_or_output_id: zoneOrOutputId, ...session });
     // Browsing an action runs it. Roon may answer with a list again (the
     // actions it came from); following that would play the item again.
     if (next.hint === 'action') {
@@ -769,6 +777,80 @@ function playSearchResult({ query, section, index, title, zoneIdentifier = null 
     if (!item?.item_key || plainBrowseText(item.title) !== title) throw new Error(`"${title}" is no longer in the search results`);
     const played = await playBrowseItem('search', item, zoneOrOutputId);
     console.log(`[search] played ${section.toLowerCase()} item; Roon answered "${played.action}"`);
+    return { title, section, zone: zoneName, message: played.message || '' };
+  });
+}
+
+// The library's artists and albums, kept in memory so searching them is
+// instant and never reaches streaming services. Refreshed in the background.
+const LIBRARY_SESSION = 'library-search';
+const LIBRARY_HIERARCHIES = { Artists: 'artists', Albums: 'albums' };
+const LIBRARY_INDEX_MAX_AGE_MS = 10 * 60 * 1000;
+let libraryIndex = null;
+let libraryIndexLoading = null;
+
+async function loadLibraryList(hierarchy) {
+  const root = await browseLevel({ hierarchy, pop_all: true, multi_session_key: LIBRARY_SESSION });
+  const level = root.list?.level;
+  const total = root.list?.count ?? 0;
+  const items = [];
+  for (let offset = 0; offset < total; offset += 100) {
+    const page = await loadBrowsePage(hierarchy, offset, 100, level, LIBRARY_SESSION);
+    (page.items || []).forEach((item, position) => {
+      if (!item?.title || !item.item_key || item.hint === 'header') return;
+      items.push({
+        title: plainBrowseText(item.title),
+        subtitle: plainBrowseText(item.subtitle),
+        image_key: item.image_key || null,
+        index: offset + position,
+      });
+    });
+  }
+  return items;
+}
+
+function refreshLibraryIndex() {
+  if (!libraryIndexLoading) {
+    libraryIndexLoading = inSearchSession(async () => ({
+      artists: await loadLibraryList('artists'),
+      albums: await loadLibraryList('albums'),
+      loadedAt: Date.now(),
+    })).then(index => {
+      libraryIndex = index;
+      console.log(`[search] library index: ${index.artists.length} artists, ${index.albums.length} albums`);
+      return index;
+    }).finally(() => { libraryIndexLoading = null; });
+  }
+  return libraryIndexLoading;
+}
+
+async function searchLibraryOnly(query) {
+  const index = libraryIndex || await refreshLibraryIndex();
+  if (Date.now() - index.loadedAt > LIBRARY_INDEX_MAX_AGE_MS) refreshLibraryIndex().catch(() => {});
+  const sections = searchLibraryIndex(index, query).map(section => ({ ...section, source: 'library' }));
+  sections.forEach(section => section.items.forEach(item => {
+    if (item.image_key) fetchImage(item.image_key, SEARCH_THUMBNAIL_SIZE).catch(() => {});
+  }));
+  return sections;
+}
+
+// Plays an artist (shuffled) or album from the library lists. The list may
+// have changed since the index was loaded, so check the name first.
+function playLibraryResult({ section, index, title, zoneIdentifier = null }) {
+  const hierarchy = LIBRARY_HIERARCHIES[section];
+  if (!hierarchy) return Promise.reject(new Error(`Unknown library section "${section}"`));
+  const { zoneOrOutputId, zoneName } = playbackTarget(zoneIdentifier);
+  if (!zoneOrOutputId) return Promise.reject(new Error('Selected zone not found or Roon not connected'));
+  return inSearchSession(async () => {
+    const root = await browseLevel({ hierarchy, pop_all: true, multi_session_key: LIBRARY_SESSION, zone_or_output_id: zoneOrOutputId });
+    const page = await loadBrowsePage(hierarchy, index, 1, root.list?.level, LIBRARY_SESSION);
+    const item = page.items?.[0];
+    if (!item?.item_key || plainBrowseText(item.title) !== title) {
+      refreshLibraryIndex().catch(() => {});
+      throw new Error(`"${title}" moved in the library; search again`);
+    }
+    const played = await playBrowseItem(hierarchy, item, zoneOrOutputId, LIBRARY_SESSION);
+    console.log(`[search] played library ${section.toLowerCase()} item; Roon answered "${played.action}"`);
     return { title, section, zone: zoneName, message: played.message || '' };
   });
 }
@@ -951,7 +1033,8 @@ const server = http.createServer((req, res) => {
         return respond(res, 400, { error: 'Expected query, section, index and title' });
       }
       const zoneIdentifier = typeof body.zone === 'string' ? body.zone : null;
-      playSearchResult({ ...body, zoneIdentifier })
+      const play = body.source === 'library' ? playLibraryResult : playSearchResult;
+      play({ ...body, zoneIdentifier })
         .then(result => respond(res, 200, result))
         .catch(error => {
           console.log('[search] could not play:', error.message);
@@ -1031,7 +1114,8 @@ const server = http.createServer((req, res) => {
   if (url === '/search') {
     const query = (new URL(req.url, 'http://localhost').searchParams.get('q') || '').trim();
     if (query.length < 2 || query.length > 100) return respond(res, 400, { error: 'Search needs 2 to 100 characters' });
-    return searchLibrary(query).then(sections => {
+    const search = settings.searchStreaming ? searchRoon : searchLibraryOnly;
+    return search(query).then(sections => {
       respond(res, 200, sections ? { query, sections } : { query, superseded: true });
     }).catch(err => respond(res, 503, { error: err.message }));
   }

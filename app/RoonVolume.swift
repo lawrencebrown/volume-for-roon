@@ -509,6 +509,7 @@ final class OutputMenuButton: FooterMenuButton {
 }
 
 struct LibrarySearchResult {
+    let source: String
     let section: String
     let index: Int
     let title: String
@@ -1236,6 +1237,12 @@ private struct RoonSettingsView: View {
                     Toggle("Show mute control", isOn: $controller.showMuteControl)
                 }
 
+                Section("Search") {
+                    Toggle("Include streaming services", isOn: $controller.searchStreaming)
+                        .disabled(!controller.canEdit || controller.isSaving)
+                        .help("Search uses your Roon library only. Turn this on to also find music from the streaming services linked to Roon, such as Qobuz or TIDAL.")
+                }
+
                 Section("Startup") {
                     Toggle("Open at login", isOn: $controller.openAtLogin)
                         .disabled(!controller.canEdit || controller.isSaving)
@@ -1303,13 +1310,14 @@ private struct RoonSettingsView: View {
 @MainActor
 final class SetupWindowController: NSWindowController, NSWindowDelegate, ObservableObject {
     // Allow room for the grouped rows, connection instructions, and footer feedback.
-    private static let preferredContentSize = NSSize(width: 500, height: 600)
+    private static let preferredContentSize = NSSize(width: 500, height: 660)
     private static let minimumContentSize = NSSize(width: 460, height: 240)
 
     @Published private(set) var zones: [RoonZoneSnapshot] = []
     @Published var zoneID: String? { didSet { clearFeedbackIfChanged(oldValue != zoneID) } }
     @Published var volumeStep = 5.0 { didSet { clearFeedbackIfChanged(oldValue != volumeStep) } }
     @Published var openAtLogin = false { didSet { clearFeedbackIfChanged(oldValue != openAtLogin) } }
+    @Published var searchStreaming = false { didSet { clearFeedbackIfChanged(oldValue != searchStreaming) } }
     @Published var showVolumeNumber = UserDefaults.standard.bool(forKey: showVolumeNumberKey) {
         didSet { saveAppearance(showVolumeNumber, key: showVolumeNumberKey, previous: oldValue) }
     }
@@ -1327,6 +1335,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
     private var savedZoneID: String?
     private var savedVolumeStep = 5.0
     private var savedOpenAtLogin = false
+    private var savedSearchStreaming = false
     private var loginItemNeedsUpdate = false
     private var onSaved: (() -> Void)?
     private var refreshTimer: Timer?
@@ -1342,7 +1351,8 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
 
     private var hasChanges: Bool {
         zoneID != savedZoneID || volumeStep != savedVolumeStep
-            || openAtLogin != savedOpenAtLogin || loginItemNeedsUpdate
+            || openAtLogin != savedOpenAtLogin || searchStreaming != savedSearchStreaming
+            || loginItemNeedsUpdate
     }
 
     convenience init(onSaved: (() -> Void)? = nil) {
@@ -1431,6 +1441,8 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
                 savedZoneID = zone?.identifier
                 savedVolumeStep = (settings["volumeStep"] as? NSNumber)?.doubleValue ?? 5
                 savedOpenAtLogin = snapshot.openAtLogin
+                savedSearchStreaming = settings["searchStreaming"] as? Bool ?? false
+                searchStreaming = savedSearchStreaming
                 zoneID = savedZoneID
                 volumeStep = savedVolumeStep
                 openAtLogin = savedOpenAtLogin
@@ -1470,6 +1482,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
         if volumeStep != savedVolumeStep { changes["volumeStep"] = Int(volumeStep) }
         let updateLoginItem = openAtLogin != savedOpenAtLogin || loginItemNeedsUpdate
         if updateLoginItem { changes["openAtLogin"] = openAtLogin }
+        if searchStreaming != savedSearchStreaming { changes["searchStreaming"] = searchStreaming }
 
         isSaving = true
         feedback = nil
@@ -1482,6 +1495,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
             savedZoneID = zoneID
             savedVolumeStep = volumeStep
             savedOpenAtLogin = openAtLogin
+            savedSearchStreaming = searchStreaming
             loginItemNeedsUpdate = updateLoginItem && !setOpenAtLogin(openAtLogin)
             feedback = loginItemNeedsUpdate
                 ? "Allow Volume for Roon in System Settings → General → Login Items."
@@ -2591,7 +2605,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         isSearchingLibrary = true
         librarySearchFailed = false
         librarySearchTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            try? await Task.sleep(nanoseconds: 150_000_000)
             guard !Task.isCancelled else { return }
             let response = await daemonRequest("/search?q=\(encodedURLComponent(query))", timeout: 10)
             guard !Task.isCancelled, query == self.trimmedPlaylistQuery,
@@ -2606,9 +2620,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             self.librarySearchQuery = query
             self.librarySearchSections = (response["sections"] as? [[String: Any]] ?? []).compactMap { section in
                 guard let title = section["title"] as? String else { return nil }
+                let source = section["source"] as? String ?? "search"
                 let items = (section["items"] as? [[String: Any]] ?? []).compactMap { item -> LibrarySearchResult? in
                     guard let itemTitle = item["title"] as? String, let index = item["index"] as? Int else { return nil }
-                    return LibrarySearchResult(section: title, index: index, title: itemTitle,
+                    return LibrarySearchResult(source: source, section: title, index: index, title: itemTitle,
                                                subtitle: item["subtitle"] as? String ?? "",
                                                imageKey: item["image_key"] as? String)
                 }
@@ -2655,9 +2670,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         }
         if librarySearchSections.isEmpty {
             if isSearchingLibrary {
-                rows.append(.message("Searching library..."))
+                rows.append(.message("Searching..."))
             } else if librarySearchFailed {
-                rows.append(.message("Library search unavailable"))
+                rows.append(.message("Search unavailable"))
             } else if rows.isEmpty {
                 rows.append(.message("No results"))
             }
@@ -2916,7 +2931,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             let response: [String: Any]?
             if let result {
                 // Search results are found again by the daemon, so this can take a second.
-                var body: [String: Any] = ["query": query, "section": result.section,
+                var body: [String: Any] = ["query": query, "section": result.section, "source": result.source,
                                            "index": result.index, "title": result.title]
                 if let zoneIdentifier { body["zone"] = zoneIdentifier }
                 response = await daemonRequest("/play-search-result", method: "POST", body: body, timeout: 10)
