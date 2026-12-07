@@ -11,7 +11,7 @@ const RoonApiImage = require('node-roon-api-image');
 const RoonApiBrowse = require('node-roon-api-browse');
 const { connectedCoreCount, roonNotFound } = require('./lib/discovery');
 const { isAuthorizedRequest } = require('./lib/local-api');
-const { numberOrNull, relativeVolumeChange } = require('./lib/volume');
+const { numberOrNull, relativeVolumeChange, volumeOutputs, eachOutput } = require('./lib/volume');
 const { transferredZoneKeys, zoneKey } = require('./lib/zone-transfers');
 
 const VERSION = require('./package.json').version;
@@ -202,6 +202,11 @@ function zoneSummary(zone) {
     track: nowPlaying?.track || '',
     artist: nowPlaying?.artist || '',
     image_key: nowPlaying?.image_key || null,
+    album: nowPlaying?.album || '',
+    length_seconds: numberOrNull(zone.now_playing?.length),
+    seek_seconds: numberOrNull(zone.now_playing?.seek_position),
+    is_next_allowed: !!zone.is_next_allowed,
+    is_previous_allowed: !!zone.is_previous_allowed,
     is_default: zoneMatchesSettings(zone),
     inactive_seconds: inactiveSince ? Math.max(0, Math.floor((Date.now() - inactiveSince) / 1000)) : 0,
   };
@@ -212,6 +217,7 @@ function normalizedNowPlaying(nowPlaying) {
   const value = {
     track: nowPlaying.three_line?.line1 || nowPlaying.two_line?.line1 || '',
     artist: nowPlaying.three_line?.line2 || nowPlaying.two_line?.line2 || '',
+    album: nowPlaying.three_line?.line3 || '',
     image_key: nowPlaying.image_key || null,
   };
   return value.track || value.artist || value.image_key ? value : null;
@@ -225,6 +231,7 @@ function rememberNowPlaying(zone) {
   if (previous
       && previous.track === nowPlaying.track
       && previous.artist === nowPlaying.artist
+      && previous.album === nowPlaying.album
       && previous.image_key === nowPlaying.image_key) return;
   lastNowPlayingByZone.set(key, nowPlaying);
   while (lastNowPlayingByZone.size > NOW_PLAYING_CACHE_LIMIT) {
@@ -251,6 +258,16 @@ function upsertZones(zones, trackPlaybackStart = true) {
     }
   });
   refreshTargetZone();
+}
+
+// Roon reports the playing position separately, about once a second.
+function updateSeekPositions(changes) {
+  changes.forEach(change => {
+    const zone = [...availableZones.values()].find(candidate => candidate.zone_id === change.zone_id);
+    if (zone?.now_playing && Number.isFinite(change.seek_position)) {
+      zone.now_playing.seek_position = change.seek_position;
+    }
+  });
 }
 
 function removeZones(zones) {
@@ -423,6 +440,7 @@ const roon = new RoonApi({
         const transferredKeys = transferredZoneKeys(availableZones, changedZones, addedZones, removedZones);
         upsertZones([...changedZones, ...addedZones]);
         removeZones(removedZones);
+        updateSeekPositions(data.zones_seek_changed || []);
         transferredKeys.forEach(key => transferredFromZoneKeys.add(key));
       }
     });
@@ -447,12 +465,27 @@ const roon = new RoonApi({
 
 roon.init_services({ required_services: [RoonApiTransport, RoonApiImage, RoonApiBrowse] });
 
+// Steps every output in the zone by the same amount, so grouped speakers keep
+// their balance. The reported volume is the zone's main output.
+function stepZoneVolume(zone, output, direction, callback) {
+  const change = relativeVolumeChange(output.volume, direction, settings.volumeStep);
+  const outputs = volumeOutputs(zone);
+  eachOutput(outputs.length ? outputs : [output], (each, done) => {
+    const eachChange = relativeVolumeChange(each.volume, direction, settings.volumeStep);
+    transport.change_volume(each, eachChange.how, eachChange.value, done);
+  }, err => callback(err, change));
+}
+
+function setZoneMute(zone, output, how, callback) {
+  const outputs = volumeOutputs(zone);
+  eachOutput(outputs.length ? outputs : [output], (each, done) => transport.mute(each, how, done), callback);
+}
+
 function changeVolume(delta, callback) {
   if (!transport || !targetOutput) {
     return callback({ error: 'Selected zone not found or Roon not connected' }, null);
   }
-  const change = relativeVolumeChange(targetOutput.volume, delta, settings.volumeStep);
-  transport.change_volume(targetOutput, change.how, change.value, function (err) {
+  stepZoneVolume(targetZone, targetOutput, delta, function (err, change) {
     if (err) return callback({ error: String(err) }, null);
     targetVolume = change.predicted;
     callback(null, { volume: targetVolume, is_muted: targetMuted, zone: targetZoneName });
@@ -464,7 +497,7 @@ function toggleMute(callback) {
     return callback({ error: 'Selected zone not found or Roon not connected' }, null);
   }
   const how = targetMuted ? 'unmute' : 'mute';
-  transport.mute(targetOutput, how, function (err) {
+  setZoneMute(targetZone, targetOutput, how, function (err) {
     if (err) return callback({ error: String(err) }, null);
     targetMuted = !targetMuted;
     callback(null, { volume: targetVolume, is_muted: targetMuted, zone: targetZoneName });
@@ -485,8 +518,8 @@ function controlZone(identifier, action, callback) {
     return callback({ error: 'Zone not found or Roon not connected' }, null);
   }
 
-  if (action === 'playpause') {
-    return transport.control(zone, 'playpause', err => {
+  if (action === 'playpause' || action === 'next' || action === 'previous') {
+    return transport.control(zone, action, err => {
       if (err) return callback({ error: String(err) }, null);
       callback(null, { zone: zone.display_name || '', state: zone.state || 'stopped' });
     });
@@ -494,14 +527,13 @@ function controlZone(identifier, action, callback) {
 
   if (action === 'mute') {
     const isMuted = !!output.volume?.is_muted;
-    return transport.mute(output, isMuted ? 'unmute' : 'mute', err => {
+    return setZoneMute(zone, output, isMuted ? 'unmute' : 'mute', err => {
       if (err) return callback({ error: String(err) }, null);
       callback(null, { zone: zone.display_name || '', volume: output.volume?.value ?? null, is_muted: !isMuted });
     });
   }
 
-  const change = relativeVolumeChange(output.volume, action === 'up' ? 1 : -1, settings.volumeStep);
-  return transport.change_volume(output, change.how, change.value, err => {
+  return stepZoneVolume(zone, output, action === 'up' ? 1 : -1, (err, change) => {
     if (err) return callback({ error: String(err) }, null);
     callback(null, { zone: zone.display_name || '', volume: change.predicted, is_muted: !!output.volume?.is_muted });
   });
@@ -814,7 +846,7 @@ const server = http.createServer((req, res) => {
     });
   }
 
-  const zoneControlMatch = url.match(/^\/zone\/([^/]+)\/(playpause|down|mute|up)$/);
+  const zoneControlMatch = url.match(/^\/zone\/([^/]+)\/(playpause|next|previous|down|mute|up)$/);
   if (req.method === 'POST' && zoneControlMatch) {
     const identifier = decodeURIComponent(zoneControlMatch[1]);
     const action = zoneControlMatch[2];

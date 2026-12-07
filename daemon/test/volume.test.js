@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { numberOrNull, predictedVolume, relativeVolumeChange } = require('../lib/volume');
+const { numberOrNull, predictedVolume, relativeVolumeChange, volumeOutputs, eachOutput } = require('../lib/volume');
 
 test('keeps floating-point Roon volume values', () => {
   assert.equal(numberOrNull(-50.5), -50.5);
@@ -25,4 +25,21 @@ test('uses one relative unit for incremental outputs', () => {
     value: -1,
     predicted: null,
   });
+});
+
+test('volumeOutputs keeps every grouped output that has a volume control', () => {
+  const zone = { outputs: [{ output_id: 'a', volume: { value: 10 } }, { output_id: 'b' }, { output_id: 'c', volume: { value: 20 } }] };
+  assert.deepEqual(volumeOutputs(zone).map(output => output.output_id), ['a', 'c']);
+  assert.deepEqual(volumeOutputs(null), []);
+});
+
+test('eachOutput calls back once after every output, with the first error', () => {
+  const calls = [];
+  let result;
+  eachOutput([{ id: 1 }, { id: 2 }], (output, done) => { calls.push(output.id); done(output.id === 2 ? 'failed' : null); },
+    err => { result = err; });
+  assert.deepEqual(calls, [1, 2]);
+  assert.equal(result, 'failed');
+  eachOutput([], () => {}, err => { result = err; });
+  assert.ok(result);
 });

@@ -1,4 +1,5 @@
 import Cocoa
+import MediaPlayer
 import ServiceManagement
 import SwiftUI
 
@@ -172,12 +173,15 @@ enum ControlAction: Int {
     case volumeDown = 1
     case mute = 2
     case volumeUp = 3
+    case previous = 4
+    case next = 5
 }
 
 struct MenuControl {
     let title: String
     let symbol: String
     let action: ControlAction
+    var isEnabled = true
 }
 
 private enum PlaybackGrid {
@@ -185,13 +189,16 @@ private enum PlaybackGrid {
     static let diameter: CGFloat = 18
     static let gap: CGFloat = 9
     static let pitch = diameter + gap
+    // With the track buttons there are more controls in the row; draw them
+    // closer together so the volume and the transfer button still fit.
+    static let compactPitch = diameter + 6
     static let volumeFont = NSFont.systemFont(ofSize: 11)
     // The pause and transfer symbols are narrower than their grid cells.
     // Use that space for percentages, including fractional values such as 88.8%.
     static let volumeAllowance: CGFloat = 35
 
-    static func center(_ index: Int) -> CGFloat {
-        start + diameter / 2 + CGFloat(index) * pitch
+    static func center(_ index: Int, controlCount: Int) -> CGFloat {
+        start + diameter / 2 + CGFloat(index) * (controlCount > 4 ? compactPitch : pitch)
     }
 }
 
@@ -213,11 +220,13 @@ struct CompactZoneDisplay {
     }
 
     var volumeCenter: CGFloat {
-        PlaybackGrid.center(controlCount) + volumeOverflow / 2
+        PlaybackGrid.center(controlCount, controlCount: controlCount) + volumeOverflow / 2
     }
 
     var transferCenter: CGFloat {
-        volume.isEmpty ? PlaybackGrid.center(controlCount) : PlaybackGrid.center(controlCount + 1) + volumeOverflow
+        volume.isEmpty
+            ? PlaybackGrid.center(controlCount, controlCount: controlCount)
+            : PlaybackGrid.center(controlCount + 1, controlCount: controlCount) + volumeOverflow
     }
 
     let pendingText: String?
@@ -1431,6 +1440,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     var compactDisplayedZoneIDs = Set<String>()
     var compactZonePlayButtons: [String: NSButton] = [:]
     var compactZoneMuteButtons: [String: NSButton] = [:]
+    var compactZoneTrackButtons: [String: [ZoneControlButton]] = [:]
+    private lazy var nowPlaying = NowPlayingBridge { [weak self] identifier, action in
+        self?.sendZoneAction(action, to: identifier)
+    }
     var zoneArtworkImages: [String: NSImage] = [:]
     var zoneArtworkKeys: [String: String] = [:]
     var artworkImagesByKey: [String: NSImage] = [:]
@@ -1543,6 +1556,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             }
             self.controlledZone = snapshot.selectedZone
             self.playingZones = snapshot.playingZones
+            self.updateNowPlaying()
             let previousTargets = self.transferTargets.map { [$0.identifier, $0.name, $0.state] }
             self.availableZones = snapshot.availableZones
             self.pruneArtworkCache()
@@ -1699,6 +1713,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 self.zoneArtworkKeys[identifier] = imageKey
                 self.zoneArtworkImages[identifier] = image
                 self.updateCompactPopoverVolume()
+                self.updateNowPlaying()
             }
         }
     }
@@ -1730,6 +1745,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         compactDisplayedZoneIDs.removeAll()
         compactZonePlayButtons.removeAll()
         compactZoneMuteButtons.removeAll()
+        compactZoneTrackButtons.removeAll()
     }
 
     fileprivate func systemPanelDidAppear() {
@@ -2092,7 +2108,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         if showMuteControl {
             controls.append(MenuControl(title: isZoneMuted ? "Unmute" : "Mute", symbol: isZoneMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", action: .mute))
         }
+        controls.append(MenuControl(title: "Previous Track", symbol: "backward.fill", action: .previous,
+                                    isEnabled: zone.isPreviousAllowed))
         controls.append(MenuControl(title: isZonePlaying ? "Pause" : "Play", symbol: isZonePlaying ? "pause.fill" : "play.fill", action: .playPause))
+        controls.append(MenuControl(title: "Next Track", symbol: "forward.fill", action: .next,
+                                    isEnabled: zone.isNextAllowed))
         return controls
     }
 
@@ -2111,6 +2131,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             return bundledTemplateImage("compact-speaker")
         case .playPause:
             return bundledTemplateImage(control.symbol == "pause.fill" ? "compact-pause" : "compact-play")
+        case .previous, .next:
+            let config = NSImage.SymbolConfiguration(pointSize: 10, weight: .regular)
+            let image = NSImage(systemSymbolName: control.symbol, accessibilityDescription: control.title)?
+                .withSymbolConfiguration(config)
+            image?.isTemplate = true
+            return image
         }
     }
 
@@ -2164,9 +2190,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             if let source = zone.zoneID {
                 addTransferButton(source, name: zoneName, rowY: rowY, in: container)
             }
-            for (slot, control) in zoneControls(zone).enumerated() {
+            let controls = zoneControls(zone)
+            for (slot, control) in controls.enumerated() {
                 let size = PlaybackGrid.diameter
-                let frame = NSRect(x: PlaybackGrid.center(slot) - size / 2, y: rowY, width: size, height: size)
+                let frame = NSRect(x: PlaybackGrid.center(slot, controlCount: controls.count) - size / 2,
+                                   y: rowY, width: size, height: size)
                 let button = MenuSymbolButton(frame: frame)
                 button.target = self
                 button.action = #selector(zonePopoverControlClicked(_:))
@@ -2178,6 +2206,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 container.addSubview(button)
                 if control.action == .playPause { compactZonePlayButtons[identifier] = button }
                 if control.action == .mute { compactZoneMuteButtons[identifier] = button }
+                if control.action == .previous || control.action == .next {
+                    button.isEnabled = control.isEnabled
+                    compactZoneTrackButtons[identifier, default: []].append(button)
+                }
             }
         }
 
@@ -2704,6 +2736,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 button.toolTip = "\(mute.title) \(zone.name)"
                 button.setAccessibilityLabel(button.toolTip)
             }
+            for button in compactZoneTrackButtons[identifier] ?? [] {
+                button.isEnabled = controls.first { $0.action == button.controlAction }?.isEnabled ?? false
+            }
+        }
+    }
+
+    // The zone the media keys and Control Center control: the one the menu
+    // bar follows, which is the zone that last started playing.
+    private func updateNowPlaying() {
+        let zone = controlledZone?.identifier != nil ? controlledZone : playingZones.first
+        let artwork = zone?.imageKey.flatMap { artworkImagesByKey[$0] }
+        nowPlaying.update(zone: zone, artwork: artwork)
+    }
+
+    private func sendZoneAction(_ action: String, to zoneIdentifier: String) {
+        let identifier = encodedURLComponent(zoneIdentifier)
+        Task { @MainActor in
+            _ = await daemonRequest("/zone/\(identifier)/\(action)", method: "POST")
+            refreshSoon()
         }
     }
 
@@ -2721,6 +2772,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         case .volumeDown: actionPath = "down"
         case .mute: actionPath = "mute"
         case .volumeUp: actionPath = "up"
+        case .previous: actionPath = "previous"
+        case .next: actionPath = "next"
         }
         let identifier = encodedURLComponent(sender.zoneIdentifier)
         Task { @MainActor in
@@ -2732,6 +2785,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         }
     }
 
+}
+
+// Shows the Roon zone in the system's Now Playing (Control Center and the
+// lock screen), so the keyboard's media keys and headphone controls reach Roon.
+final class NowPlayingBridge {
+    private let send: (_ zoneIdentifier: String, _ action: String) -> Void
+    private var zone: RoonZoneSnapshot?
+    private var shownKey: [String] = []
+    private var elapsedAnchor: (seconds: Double, date: Date)?
+
+    init(send: @escaping (_ zoneIdentifier: String, _ action: String) -> Void) {
+        self.send = send
+        let commands = MPRemoteCommandCenter.shared()
+        commands.togglePlayPauseCommand.addTarget { [weak self] _ in self?.run("playpause") ?? .commandFailed }
+        commands.playCommand.addTarget { [weak self] _ in
+            guard let self else { return .commandFailed }
+            return self.zone?.isPlayingOrLoading == true ? .success : self.run("playpause")
+        }
+        commands.pauseCommand.addTarget { [weak self] _ in
+            guard let self else { return .commandFailed }
+            return self.zone?.isPlayingOrLoading == true ? self.run("playpause") : .success
+        }
+        commands.nextTrackCommand.addTarget { [weak self] _ in self?.run("next") ?? .commandFailed }
+        commands.previousTrackCommand.addTarget { [weak self] _ in self?.run("previous") ?? .commandFailed }
+        commands.changePlaybackPositionCommand.isEnabled = false
+        commands.skipForwardCommand.isEnabled = false
+        commands.skipBackwardCommand.isEnabled = false
+    }
+
+    private func run(_ action: String) -> MPRemoteCommandHandlerStatus {
+        guard let identifier = zone?.identifier else { return .noActionableNowPlayingItem }
+        DispatchQueue.main.async { self.send(identifier, action) }
+        return .success
+    }
+
+    func update(zone: RoonZoneSnapshot?, artwork: NSImage?) {
+        self.zone = zone
+        let center = MPNowPlayingInfoCenter.default()
+        let commands = MPRemoteCommandCenter.shared()
+        guard let zone, zone.identifier != nil, !(zone.track.isEmpty && zone.artist.isEmpty) else {
+            if !shownKey.isEmpty {
+                center.nowPlayingInfo = nil
+                center.playbackState = .stopped
+                shownKey = []
+                elapsedAnchor = nil
+            }
+            return
+        }
+        commands.nextTrackCommand.isEnabled = zone.isNextAllowed
+        commands.previousTrackCommand.isEnabled = zone.isPreviousAllowed
+
+        let isPlaying = zone.isPlayingOrLoading
+        let key = [zone.identifier ?? "", zone.track, zone.artist, zone.album, zone.state, artwork == nil ? "" : "art"]
+        // Update between tracks, and when the position jumps (a seek in Roon).
+        // Otherwise macOS advances the elapsed time on its own.
+        var drifted = false
+        if let seek = zone.seekSeconds, let anchor = elapsedAnchor {
+            let expected = anchor.seconds + (isPlaying ? Date().timeIntervalSince(anchor.date) : 0)
+            drifted = abs(expected - seek) > 2
+        }
+        guard key != shownKey || drifted else { return }
+        shownKey = key
+
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: zone.track,
+            MPMediaItemPropertyArtist: zone.artist,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+        ]
+        if !zone.album.isEmpty { info[MPMediaItemPropertyAlbumTitle] = zone.album }
+        if let length = zone.lengthSeconds { info[MPMediaItemPropertyPlaybackDuration] = length }
+        if let seek = zone.seekSeconds {
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = seek
+            elapsedAnchor = (seek, Date())
+        } else {
+            elapsedAnchor = nil
+        }
+        if let artwork {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: artwork.size) { _ in artwork }
+        }
+        center.nowPlayingInfo = info
+        center.playbackState = isPlaying ? .playing : .paused
+    }
 }
 
 // The menu grows down from the status item. Keep the child at the top
