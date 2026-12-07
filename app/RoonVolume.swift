@@ -2523,6 +2523,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
         scrollView.scrollerStyle = .overlay
+        // The list sits inside the menu, so it needs no room for window bars.
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsetsZero
         scrollView.onScrollOffsetChanged = { [weak self] offset in
             self?.compactPlaylistScrollOffset = offset
         }
@@ -2835,7 +2838,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
 
     private func highlightKeyboardItem(_ item: FooterMenuButton) {
         item.setPointerInside(true)
-        item.scrollToVisible(item.bounds)
+        guard let documentView = compactPlaylistScrollView?.documentView else { return }
+        var rect = documentView.convert(item.bounds, from: item)
+        // Keep a section heading in view with the first row under it, and scroll
+        // fully to the top for the first row, so the list never starts cut off.
+        if let header = documentView.subviews.first(where: {
+            $0 is SearchSectionHeader && abs($0.frame.maxY - rect.minY) < 1
+        }) {
+            rect = rect.union(header.frame)
+        }
+        if keyboardPlaylistItems.first === item { rect = rect.union(NSRect(x: 0, y: 0, width: 1, height: 1)) }
+        documentView.scrollToVisible(rect)
     }
 
     // The arrow keys move the highlight through the list, as in a menu, and
