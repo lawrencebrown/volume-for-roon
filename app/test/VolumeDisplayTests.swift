@@ -24,6 +24,16 @@ struct VolumeDisplayTests {
             "setup_needed": ["zoneSelection": false],
         ])
         precondition(status.ok && status.selectedZone.identifier == "zone-1")
+        precondition(status.setupPhase == .ready)
+        // Setup phases from the helper's status.
+        precondition(RoonStatusSnapshot(["discovery_started": false]).setupPhase == .waitingToSearch)
+        precondition(RoonStatusSnapshot([:]).setupPhase == .searching)
+        precondition(RoonStatusSnapshot(["setup_needed": ["roonNotFound": true]]).setupPhase == .notFound)
+        let waiting = RoonStatusSnapshot(["cores_found": 1, "discovered_core_name": "Studio Mac"])
+        precondition(waiting.setupPhase == .waitingForEnable && waiting.visibleCoreName == "Studio Mac")
+        precondition(RoonStatusSnapshot(["paired": true, "setup_needed": ["zoneSelection": true]]).setupPhase == .chooseZone)
+        precondition(RoonStatusSnapshot(["ok": true, "paired": true, "setup_needed": ["zoneMissing": true]]).setupPhase == .chooseZone)
+        precondition(RoonStatusSnapshot(["paired": true]).everPaired && !RoonStatusSnapshot([:]).everPaired)
         precondition(status.selectedZone.volume == -50.5 && status.selectedZone.isPlaying)
         let now = Date()
         let move = PlaybackMove(source: "KEF", destination: "Bedroom", deadline: now.addingTimeInterval(10))

@@ -57,6 +57,12 @@ struct RoonStatusSnapshot {
     let playingZoneCount: Int
     let setupNeeded: [String: Bool]
     let openAtLogin: Bool
+    let discoveryStarted: Bool
+    let coresFound: Int
+    let coreName: String?
+    let discoveredCoreName: String?
+    let unpairedSeconds: Int?
+    let everPaired: Bool
 
     init(_ value: [String: Any]) {
         ok = value["ok"] as? Bool ?? false
@@ -67,9 +73,44 @@ struct RoonStatusSnapshot {
         transferredFromZoneIDs = Set(value["transferred_from_zone_ids"] as? [String] ?? [])
         playingZoneCount = (value["playing_zone_count"] as? NSNumber)?.intValue ?? 0
         openAtLogin = (value["settings"] as? [String: Any])?["openAtLogin"] as? Bool ?? false
+        // Older helpers do not report these; treat them as searching already.
+        discoveryStarted = value["discovery_started"] as? Bool ?? true
+        coresFound = (value["cores_found"] as? NSNumber)?.intValue ?? 0
+        coreName = value["core_name"] as? String
+        discoveredCoreName = value["discovered_core_name"] as? String
+        unpairedSeconds = (value["unpaired_seconds"] as? NSNumber)?.intValue
+        everPaired = value["ever_paired"] as? Bool ?? paired
         setupNeeded = (value["setup_needed"] as? [String: Any] ?? [:]).reduce(into: [:]) { result, item in
             result[item.key] = item.value as? Bool ?? false
         }
+    }
+}
+
+// Where Volume for Roon is in getting connected, from the helper's status.
+enum RoonSetupPhase: Equatable {
+    case waitingToSearch
+    case searching
+    case notFound
+    case waitingForEnable
+    case chooseZone
+    case ready
+}
+
+extension RoonStatusSnapshot {
+    var setupPhase: RoonSetupPhase {
+        if !paired {
+            if !discoveryStarted { return .waitingToSearch }
+            if coresFound > 0 { return .waitingForEnable }
+            return setupNeeded["roonNotFound"] == true ? .notFound : .searching
+        }
+        if ok, setupNeeded["zoneSelection"] != true, setupNeeded["zoneMissing"] != true { return .ready }
+        return .chooseZone
+    }
+
+    // The name of the Core that is paired, or the one that is waiting to be enabled.
+    var visibleCoreName: String? {
+        let name = (coreName ?? discoveredCoreName)?.trimmingCharacters(in: .whitespaces)
+        return name?.isEmpty == false ? name : nil
     }
 }
 

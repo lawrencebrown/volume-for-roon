@@ -10,6 +10,8 @@
 		1FA300E385908FAE55D8A06A /* ServiceManagement.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9CA2EB49C91067035F5A3239 /* ServiceManagement.framework */; };
 		7FBED27E8E1706BD1B547C0D /* RoonVolumeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E38AE00CAB8AF73DDE2DC56D /* RoonVolumeTests.swift */; };
 		8674383D50A238A6F880B208 /* RoonModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA2264D5F153B9BE9B75229D /* RoonModels.swift */; };
+		A1B2C3D4E5F60718293A4B53 /* JourneySimulator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B54 /* JourneySimulator.swift */; };
+		A1B2C3D4E5F60718293A4B51 /* SetupGuide.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B52 /* SetupGuide.swift */; };
 		B2B9562D7C908ECBA4346483 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 9E973AD4992FDC73EA883D82 /* PrivacyInfo.xcprivacy */; };
 		DB26DABE1378FC780F394A88 /* compact-play.svg in Resources */ = {isa = PBXBuildFile; fileRef = 8DB20D18D5EF3C9FEEDB9A5B /* compact-play.svg */; };
 		E852D44ABB1A66DC9A0726D9 /* VolumeDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9FF3CAD70BDC965794BADAC /* VolumeDisplay.swift */; };
@@ -40,6 +42,8 @@
 		EAEC02448E47D34FAE7CF242 /* RoonVolume.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RoonVolume.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F9FF3CAD70BDC965794BADAC /* VolumeDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VolumeDisplay.swift; sourceTree = "<group>"; };
 		FA2264D5F153B9BE9B75229D /* RoonModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoonModels.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B54 /* JourneySimulator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JourneySimulator.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B52 /* SetupGuide.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupGuide.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -103,6 +107,8 @@
 			isa = PBXGroup;
 			children = (
 				FA2264D5F153B9BE9B75229D /* RoonModels.swift */,
+				A1B2C3D4E5F60718293A4B54 /* JourneySimulator.swift */,
+				A1B2C3D4E5F60718293A4B52 /* SetupGuide.swift */,
 				12E27F54E6506895B80D27A8 /* RoonVolume.swift */,
 				F9FF3CAD70BDC965794BADAC /* VolumeDisplay.swift */,
 				AE8DEDDED1F825683DD64F26 /* Resources */,
@@ -240,6 +246,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				8674383D50A238A6F880B208 /* RoonModels.swift in Sources */,
+				A1B2C3D4E5F60718293A4B53 /* JourneySimulator.swift in Sources */,
+				A1B2C3D4E5F60718293A4B51 /* SetupGuide.swift in Sources */,
 				F2717550866FBCEA1FFD3F7E /* RoonVolume.swift in Sources */,
 				E852D44ABB1A66DC9A0726D9 /* VolumeDisplay.swift in Sources */,
 			);
@@ -343,7 +351,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 141;
+				CURRENT_PROJECT_VERSION = 150;
 				DEVELOPMENT_TEAM = LXNXJJY532;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
@@ -353,7 +361,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.4.1;
+				MARKETING_VERSION = 1.5.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.lawrencebrown.RoonVolume;
 				PRODUCT_NAME = RoonVolume;
 				SDKROOT = macosx;
@@ -384,7 +392,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 141;
+				CURRENT_PROJECT_VERSION = 150;
 				DEVELOPMENT_TEAM = LXNXJJY532;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
@@ -394,7 +402,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.4.1;
+				MARKETING_VERSION = 1.5.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.lawrencebrown.RoonVolume;
 				PRODUCT_NAME = RoonVolume;
 				SDKROOT = macosx;

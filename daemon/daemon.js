@@ -9,7 +9,7 @@ const RoonApi = require('node-roon-api');
 const RoonApiTransport = require('node-roon-api-transport');
 const RoonApiImage = require('node-roon-api-image');
 const RoonApiBrowse = require('node-roon-api-browse');
-const { connectedCoreCount, roonNotFound } = require('./lib/discovery');
+const { connectedCoreCount, roonNotFound, shouldDeferDiscovery, trackCoreNames } = require('./lib/discovery');
 const { isAuthorizedRequest } = require('./lib/local-api');
 const { numberOrNull, relativeVolumeChange, volumeOutputs, eachOutput } = require('./lib/volume');
 const { plainBrowseText } = require('./lib/browse-text');
@@ -50,7 +50,10 @@ let imageService = null;
 let browseService = null;
 let coreName = null;
 let paired = false;
-let unpairedSince = Date.now();
+// Null until the search for Roon starts, so "not found" waits for the search.
+let unpairedSince = null;
+let discoveryStarted = false;
+let everPaired = false;
 let activePairCount = 0;
 let availableZones = new Map();
 let lastNowPlayingByZone = new Map(Object.entries(readJson(NOW_PLAYING_CACHE_PATH, {})));
@@ -350,7 +353,7 @@ function setupNeeded() {
   return {
     daemon: false,
     roonAuthorization: !paired,
-    roonNotFound: roonNotFound({ paired, connectedCores: connectedCoreCount(roon), unpairedSince }),
+    roonNotFound: discoveryStarted && roonNotFound({ paired, connectedCores: connectedCoreCount(roon), unpairedSince }),
     zoneSelection: !(settings.selectedZoneId || settings.selectedOutputId || settings.selectedZoneName),
     zoneMissing: paired && !!(settings.selectedZoneId || settings.selectedOutputId || settings.selectedZoneName) && !fallback,
   };
@@ -365,6 +368,11 @@ function statusPayload() {
     paired,
     roon_connected: !!transport,
     core_name: coreName,
+    discovery_started: discoveryStarted,
+    cores_found: connectedCoreCount(roon),
+    discovered_core_name: [...discoveredCoreNames.values()][0] || null,
+    unpaired_seconds: !paired && unpairedSince !== null ? Math.round((Date.now() - unpairedSince) / 1000) : null,
+    ever_paired: everPaired,
     selected_zone: {
       zone_id: targetZone ? targetZone.zone_id || null : null,
       output_id: targetOutput ? targetOutput.output_id || null : null,
@@ -409,6 +417,7 @@ const roon = new RoonApi({
     activePairCount += 1;
     paired = true;
     unpairedSince = null;
+    everPaired = true;
     coreName = core.display_name;
     console.log('[roon] paired with core:', core.display_name);
     transport = core.services.RoonApiTransport;
@@ -453,6 +462,16 @@ const roon = new RoonApi({
 });
 
 roon.init_services({ required_services: [RoonApiTransport, RoonApiImage, RoonApiBrowse] });
+const discoveredCoreNames = trackCoreNames(roon);
+everPaired = !shouldDeferDiscovery({ deferRequested: true, persistedState: readJson(ROON_STATE_PATH, {}) });
+
+function startDiscovery() {
+  if (!paired) unpairedSince = Date.now();
+  if (discoveryStarted) return;
+  discoveryStarted = true;
+  console.log('[roon] searching for Roon core...');
+  roon.start_discovery();
+}
 
 // Steps every output in the zone by the same amount, so grouped speakers keep
 // their balance. The reported volume is the zone's main output.
@@ -1050,6 +1069,12 @@ const server = http.createServer((req, res) => {
     }).catch(err => respond(res, 503, { error: err.message }));
   }
 
+  // Starts the search for Roon, or restarts the "not found" timer for Try Again.
+  if (req.method === 'POST' && url === '/discovery/start') {
+    startDiscovery();
+    return respond(res, 200, { ok: true, discovery_started: discoveryStarted });
+  }
+
   if (req.method === 'POST' && url === '/settings') {
     return readBody(req, (err, body) => {
       if (err) return respond(res, 400, { error: 'Invalid JSON body' });
@@ -1194,6 +1219,10 @@ server.on('error', err => {
 
 server.listen(HTTP_PORT, '127.0.0.1', () => {
   console.log(`[http] listening on http://127.0.0.1:${HTTP_PORT}`);
-  console.log('[roon] searching for Roon core...');
-  roon.start_discovery();
+  const deferRequested = process.argv.includes('--defer-discovery');
+  if (shouldDeferDiscovery({ deferRequested, persistedState: readJson(ROON_STATE_PATH, {}) })) {
+    console.log('[roon] waiting for the setup window before searching for Roon');
+  } else {
+    startDiscovery();
+  }
 });

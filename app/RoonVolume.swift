@@ -77,7 +77,10 @@ private final class PlaybackService {
         let process = Process()
         let pipe = Pipe()
         process.executableURL = runtime
+        // On a fresh install the helper waits for the setup window before it
+        // searches, so macOS asks for Local Network access after we explain why.
         process.arguments = ["--jitless", script.path, "--app-managed"]
+            + (SetupGuide.isCompleted ? [] : ["--defer-discovery"])
         process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
         // Do not pass NODE_OPTIONS or other inherited variables to the helper.
         process.environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin"]
@@ -909,9 +912,12 @@ final class MenuPopoverContainerView: NSView {
         needsDisplay = true
     }
 
+    // Height of the setup checklist or problem banner above the zones.
+    var topInset: CGFloat = 0
+
     func zoneY(_ index: Int) -> CGFloat {
         let shift = expandedIndex.map { index > $0 ? extraHeight : 0 } ?? 0
-        return bounds.height - 88 - CGFloat(index) * 93 - shift
+        return bounds.height - topInset - 88 - CGFloat(index) * 93 - shift
     }
 
     private func artworkRect(at index: Int) -> NSRect {
@@ -1092,7 +1098,7 @@ final class MenuPopoverContainerView: NSView {
         let playlistHeight = showsPlaylistList ? playlistExtra : 0
         let footerHeight = compactFooterHeight + compactFooterBottomInset + playlistHeight
         NSColor.separatorColor.setFill()
-        if !zones.isEmpty {
+        if !zones.isEmpty || topInset > 0 {
             NSRect(x: 14, y: footerHeight, width: max(0, bounds.width - 28), height: 1).fill()
         }
 
@@ -1257,6 +1263,7 @@ private struct RoonSettingsView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     HStack(spacing: 8) {
+                        Button("Setup Guide…") { controller.onShowGuide?() }
                         Spacer(minLength: 0)
                         Button("Check Connection") { controller.refresh(manual: true) }
                             .disabled(controller.isRefreshing)
@@ -1338,6 +1345,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
     private var savedSearchStreaming = false
     private var loginItemNeedsUpdate = false
     private var onSaved: (() -> Void)?
+    var onShowGuide: (() -> Void)?
     private var refreshTimer: Timer?
 
     var hasSelectedZone: Bool {
@@ -1420,7 +1428,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
                 isRefreshing = false
                 if manual, feedback == "Checking connection…" { feedback = nil }
             }
-            guard let status = await daemonRequest("/status") else {
+            guard let status = await RoonLink.status() else {
                 canEdit = false
                 connection = "Unavailable"
                 connectionDetail = "Select Restart Volume for Roon to reconnect."
@@ -1474,11 +1482,8 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
         var changes: [String: Any] = [:]
         let selectedZone = zones.first { $0.identifier == zoneID }
         if zoneID != savedZoneID, let selectedZone {
-            changes["selectedZoneId"] = selectedZone.zoneID.map { $0 as Any } ?? NSNull()
-            changes["selectedOutputId"] = selectedZone.outputID.map { $0 as Any } ?? NSNull()
-            changes["selectedZoneName"] = selectedZone.name
-            changes["zoneMatchMode"] = "exact"
-        }
+            changes.merge(zoneSelectionChanges(selectedZone)) { _, new in new }
+            }
         if volumeStep != savedVolumeStep { changes["volumeStep"] = Int(volumeStep) }
         let updateLoginItem = openAtLogin != savedOpenAtLogin || loginItemNeedsUpdate
         if updateLoginItem { changes["openAtLogin"] = openAtLogin }
@@ -1488,7 +1493,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
         feedback = nil
         Task {
             defer { isSaving = false }
-            guard await daemonRequest("/settings", method: "POST", body: changes) != nil else {
+            guard await RoonLink.post("/settings", body: changes) != nil else {
                 feedback = "Could not save. Check the connection and try again."
                 return
             }
@@ -1622,6 +1627,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     var isPolling = false
     var hasRequestedDaemonStart = false
     var hasSyncedOpenAtLogin = false
+    var setupGuideController: SetupGuideWindowController?
+    var menuNotice: MenuNotice?
+    var noticeHeight: CGFloat = 0
+    var hasHandledFirstStatus = false
+    var isRoonReady = false
+    var isMenuBarBadged = false
+    var simulatorWindows: JourneySimulatorWindows?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if CommandLine.arguments.contains("--print-login-item-status") {
@@ -1635,7 +1647,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             return
         }
         NSApp.setActivationPolicy(.accessory)
-        PlaybackService.shared.start()
+        let arguments = CommandLine.arguments
+        if let index = arguments.firstIndex(of: "--simulate-export"), index + 1 < arguments.count {
+            makeMenuBarImage()
+            startSimulation(exportTo: URL(fileURLWithPath: arguments[index + 1]))
+            return
+        }
+        if arguments.contains("--simulate") {
+            startSimulation(exportTo: nil)
+        } else {
+            PlaybackService.shared.start()
+        }
 
         makeMenuBarImage()
         pollStatus()
@@ -1658,7 +1680,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             self.isPolling = true
             defer { self.isPolling = false }
 
-            guard let status = await daemonRequest("/status") else {
+            guard let status = await RoonLink.status() else {
                 if let pending = self.awaitingPlayback, Date() >= pending.move.deadline {
                     self.awaitingPlayback = nil
                     self.transferring = false
@@ -1670,10 +1692,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 self.requestDaemonStartIfNeeded()
                 return
             }
+            self.ingestStatus(status)
+        }
+    }
 
+    @MainActor func ingestStatus(_ status: [String: Any]) {
             let snapshot = RoonStatusSnapshot(status)
             if !self.hasSyncedOpenAtLogin {
-                _ = setOpenAtLogin(snapshot.openAtLogin)
+                if !RoonLink.isSimulating { _ = setOpenAtLogin(snapshot.openAtLogin) }
                 self.hasSyncedOpenAtLogin = true
             }
             // A successful command can precede both zone notifications. Keep the
@@ -1723,8 +1749,115 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             self.refreshNowPlayingIfNeeded()
             self.updateCompactPopoverVolume()
             self.schedulePendingStatusPollIfNeeded()
+            self.updateSetupState(snapshot)
+    }
 
+    // ── Setup guide and menu notices ────────────────────────────────────────
+
+    @MainActor private func updateSetupState(_ snapshot: RoonStatusSnapshot) {
+        isRoonReady = snapshot.ok
+        if !hasHandledFirstStatus {
+            hasHandledFirstStatus = true
+            if !SetupGuide.isCompleted {
+                // People who used an earlier version are already set up.
+                if snapshot.everPaired { SetupGuide.isCompleted = true } else { showSetupGuide() }
+            }
         }
+        // Setup finished from the menu checklist instead of the window.
+        if !SetupGuide.isCompleted, snapshot.setupPhase == .ready, setupGuideController?.isVisible != true {
+            SetupGuide.isCompleted = true
+        }
+        let notice = MenuNotice.make(for: snapshot, guideCompleted: SetupGuide.isCompleted)
+        if notice != menuNotice {
+            menuNotice = notice
+            noticeHeight = notice.map(menuNoticeHeight) ?? 0
+            rebuildCompactPopoverContent()
+        }
+        if isMenuBarBadged != (notice != nil) {
+            isMenuBarBadged = notice != nil
+            makeMenuBarImage()
+        }
+        simulatorWindows?.updatePreview()
+    }
+
+    @MainActor func showSetupGuide(resume: Bool = false) {
+        if setupGuideController == nil {
+            let controller = SetupGuideWindowController()
+            controller.onClose = { [weak self, weak controller] in
+                if controller?.model.phase == .ready { SetupGuide.isCompleted = true }
+                self?.pollStatus()
+            }
+            setupGuideController = controller
+        }
+        guard let controller = setupGuideController else { return }
+        controller.model.menuBarImage = makeMenuBarIcon(badged: false)
+        if resume { controller.model.resume() }
+        controller.show()
+    }
+
+    private var menuNoticeActions: MenuNoticeActions {
+        MenuNoticeActions(
+            findRoon: { [weak self] in
+                Task { @MainActor in
+                    _ = await RoonLink.post("/discovery/start")
+                    self?.pollStatus()
+                }
+            },
+            openRoon: { RoonLink.openRoon() },
+            chooseZone: { [weak self] identifier in
+                Task { @MainActor in
+                    guard let zone = self?.availableZones.first(where: { $0.identifier == identifier }) else { return }
+                    _ = await RoonLink.chooseZone(zone)
+                    self?.pollStatus()
+                }
+            },
+            showGuide: { [weak self] in
+                guard let self else { return }
+                if self.isSystemPanelVisible { self.compactPanelContentView?.window?.close() }
+                self.showSetupGuide(resume: true)
+            }
+        )
+    }
+
+    // The same view the menu shows, for the simulator's live preview and pictures.
+    @MainActor func makeMenuPreviewView() -> NSView {
+        makeCompactPopoverContent()
+    }
+
+    @MainActor private func startSimulation(exportTo folder: URL?) {
+        let simulator = JourneySimulator()
+        RoonLink.simulator = simulator
+        simulator.onChange = { [weak self] in
+            self?.pollStatus()
+            self?.setupGuideController?.refresh()
+        }
+        simulator.onStartJourney = { [weak self] journey in
+            guard let self else { return }
+            SetupGuide.isCompleted = !journey.isFirstRun
+            self.setupGuideController?.model.reset()
+            self.setupGuideController?.window?.close()
+            if journey.isFirstRun { self.showSetupGuide() }
+        }
+        hasHandledFirstStatus = true
+        if let folder {
+            Task { @MainActor in
+                await JourneyExport.run(
+                    to: folder,
+                    simulator: simulator,
+                    ingest: { [weak self] in self?.ingestStatus($0) },
+                    menu: { [weak self] in self?.makeCompactPopoverContent() ?? NSView() },
+                    menuBarImage: self.makeMenuBarIcon(badged: false)
+                )
+                NSApp.terminate(nil)
+            }
+            return
+        }
+        let windows = JourneySimulatorWindows(simulator: simulator) { [weak self] in
+            self?.makeCompactPopoverContent() ?? NSView()
+        }
+        simulatorWindows = windows
+        windows.show()
+        simulator.start(.happyPath)
     }
 
     @MainActor func applicationWillTerminate(_ notification: Notification) {
@@ -1761,6 +1894,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
 
     // The template image adapts to light and dark menu bars, so draw it once.
     private func makeMenuBarImage() {
+        menuBarImage = makeMenuBarIcon(badged: isMenuBarBadged)
+    }
+
+    // The dot marks setup or a problem that needs attention.
+    func makeMenuBarIcon(badged: Bool) -> NSImage {
         let h = NSStatusBar.system.thickness
         let itemWidth: CGFloat = 24
         let image = NSImage(size: NSSize(width: itemWidth, height: h), flipped: false) { _ in
@@ -1776,10 +1914,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             let text = "R" as NSString
             let size = text.size(withAttributes: attrs)
             drawCutoutText("R", at: NSPoint(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2 - 0.5), attributes: attrs)
+            if badged {
+                let center = NSPoint(x: rect.maxX - 2, y: rect.maxY - 2)
+                NSGraphicsContext.current?.compositingOperation = .clear
+                NSBezierPath(ovalIn: NSRect(x: center.x - 5, y: center.y - 5, width: 10, height: 10)).fill()
+                NSGraphicsContext.current?.compositingOperation = .sourceOver
+                NSBezierPath(ovalIn: NSRect(x: center.x - 3, y: center.y - 3, width: 6, height: 6)).fill()
+            }
             return true
         }
         image.isTemplate = true
-        menuBarImage = image
+        image.accessibilityDescription = badged ? "Volume for Roon, needs attention" : "Volume for Roon"
+        return image
     }
 
     private func zoneVolumeText(_ zone: RoonZoneSnapshot) -> String {
@@ -1883,6 +2029,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             setupWindow = SetupWindowController { [weak self] in
                 self?.pollStatus()
             }
+            setupWindow?.onShowGuide = { [weak self] in self?.showSetupGuide(resume: true) }
         }
         setupWindow?.show(on: screen)
     }
@@ -2152,6 +2299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         return NSSize(
             width: 300,
             height: CGFloat(count) * sectionHeight + separatorHeight + zonePadding + footerHeight + transferHeight
+                + noticeHeight
         )
     }
 
@@ -2359,11 +2507,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         container.playlistExtra = playlistAreaHeight
         container.expandedIndex = zones.firstIndex { $0.identifier == transferSource && transferSource != nil }
         container.extraHeight = transferHeight
+        container.topInset = noticeHeight
         container.zones = zones.map(compactZoneDisplay)
         container.onHideZone = { [weak self] identifier in
             self?.hideCompactZone(identifier)
         }
         compactPanelContentView = container
+        if let menuNotice {
+            let notice = NSHostingView(rootView: MenuNoticeView(notice: menuNotice, actions: menuNoticeActions))
+            notice.frame = NSRect(x: 0, y: frame.height - noticeHeight, width: frame.width, height: noticeHeight)
+            container.addSubview(notice)
+        }
 
         for (index, zone) in zones.enumerated() {
             let identifier = zone.identifier ?? ""
@@ -2416,6 +2570,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         playlistsButton.target = self
         playlistsButton.action = #selector(toggleCompactPlaylists)
         playlistsButton.setAccessibilityLabel(isCompactPlaylistListExpanded ? "Collapse Playlists" : "Expand Playlists")
+        playlistsButton.isEnabled = isRoonReady || isCompactPlaylistListExpanded
         container.addSubview(playlistsButton)
 
         if isCompactPlaylistListExpanded {
@@ -2441,6 +2596,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             randomAlbumButton.target = self
             randomAlbumButton.action = #selector(compactRandomAlbumClicked(_:))
             randomAlbumButton.setAccessibilityLabel("Play a Random Album")
+            randomAlbumButton.isEnabled = isRoonReady
             container.addSubview(randomAlbumButton)
         }
 

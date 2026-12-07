@@ -33,8 +33,8 @@ targets:
         DEVELOPMENT_TEAM: LXNXJJY532
         ENABLE_HARDENED_RUNTIME: YES
         ENABLE_USER_SCRIPT_SANDBOXING: NO
-        MARKETING_VERSION: 1.4.1
-        CURRENT_PROJECT_VERSION: 141
+        MARKETING_VERSION: 1.5.0
+        CURRENT_PROJECT_VERSION: 150
     postBuildScripts:
       - name: Copy Roon daemon
         script: |
