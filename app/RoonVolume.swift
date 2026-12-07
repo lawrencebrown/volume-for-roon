@@ -110,19 +110,34 @@ private final class PlaybackService {
         }
     }
 
+    nonisolated static let logURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/roon-volume.log")
+
     private static func logHandle() -> FileHandle? {
-        let url = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/roon-volume.log")
-        if !FileManager.default.fileExists(atPath: url.path) {
-            FileManager.default.createFile(atPath: url.path, contents: nil)
+        trimLogIfNeeded()
+        // Append mode: every write goes to the current end, so the log can be
+        // trimmed while the helper is running.
+        let descriptor = open(logURL.path, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+        guard descriptor >= 0 else { return nil }
+        return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    }
+
+    // Once the log passes 1 MB, keep only its last 200 KB, from a line start,
+    // so it never grows without limit. Runs at start and then every hour.
+    nonisolated static func trimLogIfNeeded() {
+        let path = logURL.path
+        guard let size = (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int,
+              size > 1_000_000,
+              let handle = FileHandle(forUpdatingAtPath: path) else { return }
+        defer { try? handle.close() }
+        let keep = 200_000
+        try? handle.seek(toOffset: UInt64(size - keep))
+        var tail = (try? handle.readToEnd()) ?? Data()
+        if let newline = tail.firstIndex(of: UInt8(ascii: "\n")) {
+            tail = tail.suffix(from: tail.index(after: newline))
         }
-        // Start afresh once the log passes 1 MB, so it never grows without limit.
-        if let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int, size > 1_000_000 {
-            try? Data().write(to: url)
-        }
-        guard let handle = try? FileHandle(forWritingTo: url) else { return nil }
-        handle.seekToEndOfFile()
-        return handle
+        try? handle.truncate(atOffset: 0)
+        try? handle.write(contentsOf: tail)
     }
 
     func stop() {
@@ -1725,6 +1740,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     var showVolumeNumber = userDefaultBool(showVolumeNumberKey, default: true)
     var showMuteControl = userDefaultBool(showMuteControlKey, default: true)
     var pollTimer: Timer?
+    var logTrimTimer: Timer?
     var isPolling = false
     var isPollRequestedAgain = false
     var consecutiveStatusFailures = 0
@@ -1764,11 +1780,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
 
         makeMenuBarImage()
         pollStatus()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            self?.pollStatus()
+        updatePollInterval()
+        // Keep the log in check on Macs that stay on for weeks.
+        logTrimTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in
+            Task.detached(priority: .background) { PlaybackService.trimLogIfNeeded() }
         }
-        // Let macOS group the checks with other work, which saves power.
-        pollTimer?.tolerance = 1
+        logTrimTimer?.tolerance = 600
 
         NotificationCenter.default.addObserver(
             self,
@@ -1840,10 +1857,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
 
     // A refresh asked for during a check runs once that check is done, so the
     // result of a click is not lost behind an answer from before it.
-    private func pollAgainIfRequested() {
+    @MainActor private func pollAgainIfRequested() {
+        updatePollInterval()
         guard isPollRequestedAgain else { return }
         isPollRequestedAgain = false
         DispatchQueue.main.async { [weak self] in self?.pollStatus() }
+    }
+
+    // Check every 3 seconds while someone is looking: the menu, setup or
+    // Settings is open, or something is in progress. Otherwise every 15
+    // seconds, which is enough for the menu bar badge and saves power.
+    @MainActor private var desiredPollInterval: TimeInterval {
+        let isBusy = isSystemPanelVisible
+            || setupGuideController?.isVisible == true
+            || setupWindow?.window?.isVisible == true
+            || !SetupGuide.isCompleted
+            || transferring
+            || awaitingPlayback != nil
+            || consecutiveStatusFailures > 0
+            || RoonLink.isSimulating
+        return isBusy ? 3 : 15
+    }
+
+    @MainActor private func updatePollInterval() {
+        let interval = desiredPollInterval
+        guard pollTimer?.timeInterval != interval else { return }
+        pollTimer?.invalidate()
+        pollTimer = makePollTimer(interval)
+        // Let macOS group the checks with other work, which saves power.
+        pollTimer?.tolerance = interval / 3
+    }
+
+    // A target and selector, so the timer's block does not capture the delegate.
+    private func makePollTimer(_ interval: TimeInterval) -> Timer {
+        Timer.scheduledTimer(timeInterval: interval, target: self, selector: #selector(pollTimerFired),
+                             userInfo: nil, repeats: true)
+    }
+
+    @objc private func pollTimerFired() {
+        pollStatus()
     }
 
     private func setStatusMessage(_ message: String) {
@@ -1955,6 +2007,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         controller.model.menuBarImage = makeMenuBarIcon(badged: false)
         if resume { controller.model.resume() }
         controller.show()
+        updatePollInterval()
     }
 
     // The MenuBarExtra's button, found in the status bar window AppKit made for it.
@@ -2241,6 +2294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             setupWindow?.onShowGuide = { [weak self] in self?.showSetupGuide(resume: true) }
         }
         setupWindow?.show(on: screen)
+        updatePollInterval()
     }
 
     private func clearCompactViewReferences() {
@@ -2261,10 +2315,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         installKeyboardMonitor()
         refreshNowPlayingIfNeeded()
         pollStatus()
+        Task { @MainActor in self.updatePollInterval() }
     }
 
     fileprivate func systemPanelDidDisappear() {
         isSystemPanelVisible = false
+        // Check once more soon after closing, then settle to the slower pace.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            self?.updatePollInterval()
+        }
         panelScreen = nil
         if let keyboardMonitor { NSEvent.removeMonitor(keyboardMonitor) }
         keyboardMonitor = nil
