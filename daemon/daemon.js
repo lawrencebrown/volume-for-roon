@@ -202,8 +202,6 @@ function zoneSummary(zone) {
     track: nowPlaying?.track || '',
     artist: nowPlaying?.artist || '',
     image_key: nowPlaying?.image_key || null,
-    is_next_allowed: !!zone.is_next_allowed,
-    is_previous_allowed: !!zone.is_previous_allowed,
     is_default: zoneMatchesSettings(zone),
     inactive_seconds: inactiveSince ? Math.max(0, Math.floor((Date.now() - inactiveSince) / 1000)) : 0,
   };
@@ -502,8 +500,8 @@ function controlZone(identifier, action, callback) {
     return callback({ error: 'Zone not found or Roon not connected' }, null);
   }
 
-  if (action === 'playpause' || action === 'next' || action === 'previous') {
-    return transport.control(zone, action, err => {
+  if (action === 'playpause') {
+    return transport.control(zone, 'playpause', err => {
       if (err) return callback({ error: String(err) }, null);
       callback(null, { zone: zone.display_name || '', state: zone.state || 'stopped' });
     });
@@ -830,7 +828,7 @@ const server = http.createServer((req, res) => {
     });
   }
 
-  const zoneControlMatch = url.match(/^\/zone\/([^/]+)\/(playpause|next|previous|down|mute|up)$/);
+  const zoneControlMatch = url.match(/^\/zone\/([^/]+)\/(playpause|down|mute|up)$/);
   if (req.method === 'POST' && zoneControlMatch) {
     const identifier = decodeURIComponent(zoneControlMatch[1]);
     const action = zoneControlMatch[2];

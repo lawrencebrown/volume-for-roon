@@ -15,8 +15,6 @@ struct RoonZoneSnapshot {
     let track: String
     let artist: String
     let imageKey: String?
-    let isNextAllowed: Bool
-    let isPreviousAllowed: Bool
     let isDefault: Bool
     let inactiveSeconds: Int
 
@@ -40,8 +38,6 @@ struct RoonZoneSnapshot {
         track = value["track"] as? String ?? ""
         artist = value["artist"] as? String ?? ""
         imageKey = value["image_key"] as? String
-        isNextAllowed = value["is_next_allowed"] as? Bool ?? false
-        isPreviousAllowed = value["is_previous_allowed"] as? Bool ?? false
         isDefault = value["is_default"] as? Bool ?? false
         inactiveSeconds = (value["inactive_seconds"] as? NSNumber)?.intValue ?? 0
     }

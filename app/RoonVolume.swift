@@ -172,15 +172,12 @@ enum ControlAction: Int {
     case volumeDown = 1
     case mute = 2
     case volumeUp = 3
-    case previous = 4
-    case next = 5
 }
 
 struct MenuControl {
     let title: String
     let symbol: String
     let action: ControlAction
-    var isEnabled = true
 }
 
 private enum PlaybackGrid {
@@ -188,16 +185,13 @@ private enum PlaybackGrid {
     static let diameter: CGFloat = 18
     static let gap: CGFloat = 9
     static let pitch = diameter + gap
-    // With the track buttons there are more controls in the row; draw them
-    // closer together so the volume and the transfer button still fit.
-    static let compactPitch = diameter + 6
     static let volumeFont = NSFont.systemFont(ofSize: 11)
     // The pause and transfer symbols are narrower than their grid cells.
     // Use that space for percentages, including fractional values such as 88.8%.
     static let volumeAllowance: CGFloat = 35
 
-    static func center(_ index: Int, controlCount: Int) -> CGFloat {
-        start + diameter / 2 + CGFloat(index) * (controlCount > 4 ? compactPitch : pitch)
+    static func center(_ index: Int) -> CGFloat {
+        start + diameter / 2 + CGFloat(index) * pitch
     }
 }
 
@@ -219,13 +213,11 @@ struct CompactZoneDisplay {
     }
 
     var volumeCenter: CGFloat {
-        PlaybackGrid.center(controlCount, controlCount: controlCount) + volumeOverflow / 2
+        PlaybackGrid.center(controlCount) + volumeOverflow / 2
     }
 
     var transferCenter: CGFloat {
-        volume.isEmpty
-            ? PlaybackGrid.center(controlCount, controlCount: controlCount)
-            : PlaybackGrid.center(controlCount + 1, controlCount: controlCount) + volumeOverflow
+        volume.isEmpty ? PlaybackGrid.center(controlCount) : PlaybackGrid.center(controlCount + 1) + volumeOverflow
     }
 
     let pendingText: String?
@@ -1439,7 +1431,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     var compactDisplayedZoneIDs = Set<String>()
     var compactZonePlayButtons: [String: NSButton] = [:]
     var compactZoneMuteButtons: [String: NSButton] = [:]
-    var compactZoneTrackButtons: [String: [ZoneControlButton]] = [:]
     var zoneArtworkImages: [String: NSImage] = [:]
     var zoneArtworkKeys: [String: String] = [:]
     var artworkImagesByKey: [String: NSImage] = [:]
@@ -1739,7 +1730,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         compactDisplayedZoneIDs.removeAll()
         compactZonePlayButtons.removeAll()
         compactZoneMuteButtons.removeAll()
-        compactZoneTrackButtons.removeAll()
     }
 
     fileprivate func systemPanelDidAppear() {
@@ -2102,11 +2092,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         if showMuteControl {
             controls.append(MenuControl(title: isZoneMuted ? "Unmute" : "Mute", symbol: isZoneMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", action: .mute))
         }
-        controls.append(MenuControl(title: "Previous Track", symbol: "backward.fill", action: .previous,
-                                    isEnabled: zone.isPreviousAllowed))
         controls.append(MenuControl(title: isZonePlaying ? "Pause" : "Play", symbol: isZonePlaying ? "pause.fill" : "play.fill", action: .playPause))
-        controls.append(MenuControl(title: "Next Track", symbol: "forward.fill", action: .next,
-                                    isEnabled: zone.isNextAllowed))
         return controls
     }
 
@@ -2125,12 +2111,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             return bundledTemplateImage("compact-speaker")
         case .playPause:
             return bundledTemplateImage(control.symbol == "pause.fill" ? "compact-pause" : "compact-play")
-        case .previous, .next:
-            let config = NSImage.SymbolConfiguration(pointSize: 10, weight: .regular)
-            let image = NSImage(systemSymbolName: control.symbol, accessibilityDescription: control.title)?
-                .withSymbolConfiguration(config)
-            image?.isTemplate = true
-            return image
         }
     }
 
@@ -2184,11 +2164,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             if let source = zone.zoneID {
                 addTransferButton(source, name: zoneName, rowY: rowY, in: container)
             }
-            let controls = zoneControls(zone)
-            for (slot, control) in controls.enumerated() {
+            for (slot, control) in zoneControls(zone).enumerated() {
                 let size = PlaybackGrid.diameter
-                let frame = NSRect(x: PlaybackGrid.center(slot, controlCount: controls.count) - size / 2,
-                                   y: rowY, width: size, height: size)
+                let frame = NSRect(x: PlaybackGrid.center(slot) - size / 2, y: rowY, width: size, height: size)
                 let button = MenuSymbolButton(frame: frame)
                 button.target = self
                 button.action = #selector(zonePopoverControlClicked(_:))
@@ -2200,10 +2178,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 container.addSubview(button)
                 if control.action == .playPause { compactZonePlayButtons[identifier] = button }
                 if control.action == .mute { compactZoneMuteButtons[identifier] = button }
-                if control.action == .previous || control.action == .next {
-                    button.isEnabled = control.isEnabled
-                    compactZoneTrackButtons[identifier, default: []].append(button)
-                }
             }
         }
 
@@ -2730,9 +2704,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 button.toolTip = "\(mute.title) \(zone.name)"
                 button.setAccessibilityLabel(button.toolTip)
             }
-            for button in compactZoneTrackButtons[identifier] ?? [] {
-                button.isEnabled = controls.first { $0.action == button.controlAction }?.isEnabled ?? false
-            }
         }
     }
 
@@ -2750,8 +2721,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         case .volumeDown: actionPath = "down"
         case .mute: actionPath = "mute"
         case .volumeUp: actionPath = "up"
-        case .previous: actionPath = "previous"
-        case .next: actionPath = "next"
         }
         let identifier = encodedURLComponent(sender.zoneIdentifier)
         Task { @MainActor in
