@@ -209,9 +209,6 @@ private enum PlaybackGrid {
     static let gap: CGFloat = 9
     static let pitch = diameter + gap
     static let volumeFont = NSFont.systemFont(ofSize: 11)
-    // The pause and transfer symbols are narrower than their grid cells.
-    // Use that space for percentages, including fractional values such as 88.8%.
-    static let volumeAllowance: CGFloat = 35
 
     static func center(_ index: Int) -> CGFloat {
         start + diameter / 2 + CGFloat(index) * pitch
@@ -231,16 +228,30 @@ struct CompactZoneDisplay {
         ceil((volume as NSString).size(withAttributes: [.font: PlaybackGrid.volumeFont]).width)
     }
 
-    var volumeOverflow: CGFloat {
-        max(0, volumeWidth - PlaybackGrid.volumeAllowance)
+    // The percentage sits between minus and plus. Its slot is at least as wide
+    // as "100%", so plus stays put while the volume changes.
+    private static let volumePadding: CGFloat = 6
+    private static let minimumVolumeSlot = ceil(("100%" as NSString).size(withAttributes: [.font: PlaybackGrid.volumeFont]).width)
+
+    private var volumeSlot: CGFloat {
+        max(volumeWidth, Self.minimumVolumeSlot)
+    }
+
+    // How far plus and the controls after it move right to make room.
+    private var volumeShift: CGFloat {
+        volume.isEmpty ? 0 : volumeSlot + Self.volumePadding * 2 - PlaybackGrid.gap
+    }
+
+    func controlCenter(_ slot: Int) -> CGFloat {
+        PlaybackGrid.center(slot) + (slot >= 1 ? volumeShift : 0)
     }
 
     var volumeCenter: CGFloat {
-        PlaybackGrid.center(controlCount) + volumeOverflow / 2
+        PlaybackGrid.start + PlaybackGrid.diameter + Self.volumePadding + volumeSlot / 2
     }
 
     var transferCenter: CGFloat {
-        volume.isEmpty ? PlaybackGrid.center(controlCount) : PlaybackGrid.center(controlCount + 1) + volumeOverflow
+        controlCenter(controlCount)
     }
 
     let pendingText: String?
@@ -533,6 +544,14 @@ final class PlaylistZoneButton: FooterMenuButton {
     var zoneIdentifier = ""
 }
 
+// The first letters of an artist's first and last words: "Donato Wharton"
+// gives "DW", "Björk" gives "B".
+func artistInitials(_ name: String) -> String {
+    let words = name.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" })
+    let letters = [words.first, words.count > 1 ? words.last : nil].compactMap { $0?.first }
+    return String(letters).uppercased()
+}
+
 // A library search result: a thumbnail, then the title and a dimmer subtitle.
 final class SearchResultButton: PlaylistMenuButton {
     var thumbnail: NSImage? {
@@ -553,6 +572,18 @@ final class SearchResultButton: PlaylistMenuButton {
         } else {
             NSColor.labelColor.withAlphaComponent(0.08).setFill()
             clip.fill()
+            // An artist without a photo gets their initials, as in Roon.
+            if searchResult?.section == "Artists", !(isPointerHighlighted || isHighlighted) {
+                let initials = artistInitials(title) as NSString
+                let attributes: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: 9, weight: .semibold),
+                    .foregroundColor: NSColor.secondaryLabelColor,
+                ]
+                let size = initials.size(withAttributes: attributes)
+                initials.draw(at: NSPoint(x: round(imageRect.midX - size.width / 2),
+                                          y: round(imageRect.midY - size.height / 2)),
+                              withAttributes: attributes)
+            }
         }
         // While the row is highlighted, by the pointer or the arrow keys, show
         // what a click does: play, or shuffle for an artist.
@@ -616,6 +647,14 @@ final class SearchArtwork {
 
     func cachedImage(_ key: String) -> NSImage? {
         images.object(forKey: key as NSString)
+    }
+
+    // Thumbnails the daemon sent with the results, so rows draw with them.
+    func store(base64 encoded: String, for key: String) {
+        guard cachedImage(key) == nil,
+              let data = Data(base64Encoded: encoded),
+              let image = NSImage(data: data) else { return }
+        images.setObject(image, forKey: key as NSString)
     }
 
     func load(_ key: String, completion: @escaping (NSImage) -> Void) {
@@ -891,7 +930,7 @@ final class MenuPopoverContainerView: NSView {
     var expandedIndex: Int?
     var extraHeight: CGFloat = 0
 
-    // The playlist list sits between "Playlists..." and "Random Album...".
+    // The playlist list sits between "Library..." and "Random Album...".
     // Like the drawer, it grows from the footer: rows above it move with the
     // panel's top edge and the rows below it stay put.
     weak var playlistArea: NSView?
@@ -1124,14 +1163,14 @@ final class MenuSymbolButton: ZoneControlButton {
             super.draw(dirtyRect)
             return
         }
+        // A solid disc with the sign cut out, to match the solid speaker and
+        // pause symbols. The button has its own layer, so the cut shows the menu.
         let center = NSPoint(x: bounds.midX, y: bounds.midY)
-        NSColor.labelColor.setStroke()
-        let ring = NSBezierPath(ovalIn: bounds.insetBy(dx: 0.5, dy: 0.5))
-        ring.lineWidth = 1
-        ring.stroke()
+        NSColor.labelColor.setFill()
+        NSBezierPath(ovalIn: bounds).fill()
 
         let sign = NSBezierPath()
-        sign.lineWidth = 1.6
+        sign.lineWidth = 1.8
         sign.lineCapStyle = .round
         sign.move(to: NSPoint(x: center.x - 4, y: center.y))
         sign.line(to: NSPoint(x: center.x + 4, y: center.y))
@@ -1139,7 +1178,11 @@ final class MenuSymbolButton: ZoneControlButton {
             sign.move(to: NSPoint(x: center.x, y: center.y - 4))
             sign.line(to: NSPoint(x: center.x, y: center.y + 4))
         }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current?.compositingOperation = .destinationOut
+        NSColor.black.setStroke()
         sign.stroke()
+        NSGraphicsContext.restoreGraphicsState()
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -2238,7 +2281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     }
 
     // The menu's rows from top to bottom: the output list when it is open, then
-    // Open Roon, Playlists..., Random Album... (or its zone buttons) and Settings...
+    // Open Roon, Library..., Random Album... (or its zone buttons) and Settings...
     private var panelKeyboardRows: [FooterMenuButton] {
         guard let container = compactPanelContentView else { return [] }
         var rows: [FooterMenuButton] = []
@@ -2583,9 +2626,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             if let source = zone.zoneID {
                 addTransferButton(source, name: zoneName, rowY: rowY, in: container)
             }
+            let display = compactZoneDisplay(zone)
             for (slot, control) in zoneControls(zone).enumerated() {
                 let size = PlaybackGrid.diameter
-                let frame = NSRect(x: PlaybackGrid.center(slot) - size / 2, y: rowY, width: size, height: size)
+                let frame = NSRect(x: display.controlCenter(slot) - size / 2, y: rowY, width: size, height: size)
                 let button = MenuSymbolButton(frame: frame)
                 button.target = self
                 button.action = #selector(zonePopoverControlClicked(_:))
@@ -2623,10 +2667,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 height: compactFooterRowHeight
             )
         )
-        playlistsButton.title = "Playlists..."
+        playlistsButton.title = "Library..."
         playlistsButton.target = self
         playlistsButton.action = #selector(toggleCompactPlaylists)
-        playlistsButton.setAccessibilityLabel(isCompactPlaylistListExpanded ? "Collapse Playlists" : "Expand Playlists")
+        playlistsButton.setAccessibilityLabel(isCompactPlaylistListExpanded ? "Collapse Library" : "Expand Library")
         playlistsButton.isEnabled = isRoonReady || isCompactPlaylistListExpanded
         container.addSubview(playlistsButton)
 
@@ -2836,6 +2880,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 let source = section["source"] as? String ?? "search"
                 let items = (section["items"] as? [[String: Any]] ?? []).compactMap { item -> LibrarySearchResult? in
                     guard let itemTitle = item["title"] as? String, let index = item["index"] as? Int else { return nil }
+                    if let key = item["image_key"] as? String, let encoded = item["image"] as? String {
+                        SearchArtwork.shared.store(base64: encoded, for: key)
+                    }
                     return LibrarySearchResult(source: source, section: title, index: index, title: itemTitle,
                                                subtitle: item["subtitle"] as? String ?? "",
                                                imageKey: item["image_key"] as? String)

@@ -918,6 +918,27 @@ function fetchImage(imageKey, size) {
   return request;
 }
 
+// Waits a moment for the results' thumbnails and sends the ready ones inline,
+// so rows appear with their artwork instead of filling in one by one. Any
+// still loading after the wait are fetched by the app through /image.
+const THUMBNAIL_WAIT_MS = 700;
+
+// Returns copies, so the library index items are never changed.
+async function attachThumbnails(sections) {
+  const copies = sections.map(section => ({ ...section, items: section.items.map(item => ({ ...item })) }));
+  const items = copies.flatMap(section => section.items).filter(item => item.image_key);
+  const fetches = items.map(item => fetchImage(item.image_key, SEARCH_THUMBNAIL_SIZE).catch(() => null));
+  await Promise.race([
+    Promise.all(fetches),
+    new Promise(resolve => setTimeout(resolve, THUMBNAIL_WAIT_MS)),
+  ]);
+  for (const item of items) {
+    const image = imageCache.get(`${item.image_key}@${SEARCH_THUMBNAIL_SIZE}`);
+    if (image) item.image = image.body.toString('base64');
+  }
+  return copies;
+}
+
 async function playRandomAlbum({ zoneIdentifier = null } = {}) {
   const playbackZone = zoneIdentifier ? findZone(zoneIdentifier) : targetZone;
   const playbackOutput = playbackZone ? preferredOutput(playbackZone) : targetOutput;
@@ -1140,7 +1161,8 @@ const server = http.createServer((req, res) => {
     const query = (new URL(req.url, 'http://localhost').searchParams.get('q') || '').trim();
     if (query.length < 2 || query.length > 100) return respond(res, 400, { error: 'Search needs 2 to 100 characters' });
     const search = settings.searchStreaming ? searchRoon : searchLibraryOnly;
-    return search(query).then(sections => {
+    return search(query).then(async sections => {
+      if (sections) sections = await attachThumbnails(sections);
       respond(res, 200, sections ? { query, sections } : { query, superseded: true });
     }).catch(err => respond(res, 503, { error: err.message }));
   }
