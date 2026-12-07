@@ -681,9 +681,14 @@ function playbackTarget(zoneIdentifier) {
 }
 
 async function openSearch(query, zoneOrOutputId) {
-  await browseLevel({ hierarchy: 'search', input: query, pop_all: true, zone_or_output_id: zoneOrOutputId });
-  const root = await loadBrowsePage('search', 0, 20);
-  return root.items || [];
+  // Retry once if Roon answers before the result categories are ready.
+  for (let attempt = 0; ; attempt += 1) {
+    await browseLevel({ hierarchy: 'search', input: query, pop_all: true, zone_or_output_id: zoneOrOutputId });
+    const root = await loadBrowsePage('search', 0, 20);
+    const items = root.items || [];
+    if (attempt > 0 || items.some(item => item.hint === 'list')) return items;
+    await new Promise(resolve => setTimeout(resolve, 300));
+  }
 }
 
 // Returns the first few artists, albums and tracks, or null when a newer
@@ -723,15 +728,17 @@ function searchLibrary(query) {
   });
 }
 
-// Follows an item's lists (album, then "Play Album", then "Play Now") until
-// Roon runs an action.
+// Follows an item's lists until Roon runs an action. A search result opens on
+// a single entry first (an album's edition, or the track itself), then a play
+// list such as "Play Album", then the action, such as "Play Now".
 async function playBrowseItem(hierarchy, item, zoneOrOutputId) {
   let selected = await browseLevel({ hierarchy, item_key: item.item_key, zone_or_output_id: zoneOrOutputId });
-  for (let depth = 0; selected.action === 'list' && depth < 4; depth += 1) {
-    const actions = await loadBrowseItems(hierarchy, selected.list?.level);
-    const action = pickPlayAction(actions);
-    if (!action) throw new Error(`No play action found for "${item.title}"`);
-    selected = await browseLevel({ hierarchy, item_key: action.item_key, zone_or_output_id: zoneOrOutputId });
+  for (let depth = 0; selected.action === 'list' && depth < 5; depth += 1) {
+    const items = await loadBrowseItems(hierarchy, selected.list?.level);
+    const onlyList = items.length === 1 && /^(list|action_list)$/.test(items[0].hint || '') ? items[0] : null;
+    const next = pickPlayAction(items) || onlyList;
+    if (!next) throw new Error(`No play action found for "${item.title}"`);
+    selected = await browseLevel({ hierarchy, item_key: next.item_key, zone_or_output_id: zoneOrOutputId });
   }
   if (selected.action === 'list') throw new Error(`No play action found for "${item.title}"`);
   if (selected.action === 'message' && selected.is_error) throw new Error(selected.message || 'Roon could not play this');
@@ -937,7 +944,10 @@ const server = http.createServer((req, res) => {
       const zoneIdentifier = typeof body.zone === 'string' ? body.zone : null;
       playSearchResult({ ...body, zoneIdentifier })
         .then(result => respond(res, 200, result))
-        .catch(error => respond(res, 503, { error: error.message }));
+        .catch(error => {
+          console.log('[search] could not play:', error.message);
+          respond(res, 503, { error: error.message });
+        });
     });
   }
 
