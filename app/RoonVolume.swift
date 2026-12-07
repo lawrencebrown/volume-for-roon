@@ -1674,6 +1674,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
 
     }
 
+    // Opening the app again from Finder, Spotlight or Launchpad. A menu bar app
+    // shows no window of its own, so show what the person is most likely after.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        Task { @MainActor in
+            if !SetupGuide.isCompleted {
+                showSetupGuide(resume: true)
+            } else if isMenuBarIconHidden {
+                showHiddenIconAlert()
+            } else {
+                openMenuFromMenuBar()
+            }
+        }
+        return false
+    }
+
+    @MainActor private func showHiddenIconAlert() {
+        let alert = NSAlert()
+        alert.messageText = "Volume for Roon is in your menu bar"
+        alert.informativeText = "The menu bar is hiding its icon. It may be full, or an app such as Ice or Bartender may have tucked it away. Move the R into view to use it."
+        alert.icon = NSApp.applicationIconImage
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
     private func pollStatus() {
         Task { @MainActor in
             guard !self.isPolling else { return }

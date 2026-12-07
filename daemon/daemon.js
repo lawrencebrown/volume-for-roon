@@ -9,7 +9,7 @@ const RoonApi = require('node-roon-api');
 const RoonApiTransport = require('node-roon-api-transport');
 const RoonApiImage = require('node-roon-api-image');
 const RoonApiBrowse = require('node-roon-api-browse');
-const { connectedCoreCount, roonNotFound, shouldDeferDiscovery, trackCoreNames } = require('./lib/discovery');
+const { roonNotFound, shouldDeferDiscovery, trackCoreConnections } = require('./lib/discovery');
 const { isAuthorizedRequest } = require('./lib/local-api');
 const { numberOrNull, relativeVolumeChange, volumeOutputs, eachOutput } = require('./lib/volume');
 const { plainBrowseText } = require('./lib/browse-text');
@@ -353,7 +353,7 @@ function setupNeeded() {
   return {
     daemon: false,
     roonAuthorization: !paired,
-    roonNotFound: discoveryStarted && roonNotFound({ paired, connectedCores: connectedCoreCount(roon), unpairedSince }),
+    roonNotFound: discoveryStarted && roonNotFound({ paired, connectedCores: coreConnections.open.size, unpairedSince }),
     zoneSelection: !(settings.selectedZoneId || settings.selectedOutputId || settings.selectedZoneName),
     zoneMissing: paired && !!(settings.selectedZoneId || settings.selectedOutputId || settings.selectedZoneName) && !fallback,
   };
@@ -369,8 +369,8 @@ function statusPayload() {
     roon_connected: !!transport,
     core_name: coreName,
     discovery_started: discoveryStarted,
-    cores_found: connectedCoreCount(roon),
-    discovered_core_name: [...discoveredCoreNames.values()][0] || null,
+    cores_found: coreConnections.open.size,
+    discovered_core_name: [...coreConnections.names.values()][0] || null,
     unpaired_seconds: !paired && unpairedSince !== null ? Math.round((Date.now() - unpairedSince) / 1000) : null,
     ever_paired: everPaired,
     selected_zone: {
@@ -462,7 +462,7 @@ const roon = new RoonApi({
 });
 
 roon.init_services({ required_services: [RoonApiTransport, RoonApiImage, RoonApiBrowse] });
-const discoveredCoreNames = trackCoreNames(roon);
+const coreConnections = trackCoreConnections(roon, { log: (line) => console.log(line) });
 everPaired = !shouldDeferDiscovery({ deferRequested: true, persistedState: readJson(ROON_STATE_PATH, {}) });
 
 function startDiscovery() {

@@ -11,13 +11,6 @@ function roonNotFound({ paired, connectedCores, unpairedSince, now = Date.now() 
     && now - unpairedSince > SEARCH_HINT_MS;
 }
 
-// node-roon-api keeps one connection per discovered core. It has no public
-// "found" callback when pairing is used, so read the count defensively.
-function connectedCoreCount(roon) {
-  const connections = roon && roon._sood_conns;
-  return connections && typeof connections === 'object' ? Object.keys(connections).length : 0;
-}
-
 // A fresh install waits for the setup window before it searches, so macOS
 // asks for Local Network access only after the app has explained why. Once
 // a Core has ever been paired, the search starts straight away as before.
@@ -27,20 +20,68 @@ function shouldDeferDiscovery({ deferRequested, persistedState }) {
   return !!deferRequested && !hasPaired;
 }
 
-// Roon answers each new connection with its name before the extension is
-// enabled. node-roon-api drops that answer, so keep the name per connection.
-function trackCoreNames(roon, names = new Map()) {
+// Follows node-roon-api's connections to each Core it discovers.
+//
+// - names: the name each Core gives before the extension is enabled, which
+//   node-roon-api drops.
+// - open: connections that actually opened. node-roon-api records a Core as
+//   soon as it starts connecting, so only these count as found.
+//
+// node-roon-api also never forgets a connection that fails before it opens,
+// and ignores that Core from then on. Forget it here so the next discovery
+// reply (every 10 seconds) connects again.
+function trackCoreConnections(roon, { log = () => {} } = {}) {
+  const names = new Map();
+  const open = new Set();
+  const reported = new Set();
   const connect = roon.ws_connect.bind(roon);
+
+  function forget(moo, transport) {
+    const connections = roon._sood_conns;
+    if (!connections || typeof connections !== 'object') return;
+    for (const [id, connection] of Object.entries(connections)) {
+      if (connection !== moo) continue;
+      delete connections[id];
+      const where = `${transport.host}:${transport.port}`;
+      if (!reported.has(where)) {
+        reported.add(where);
+        log(`[roon] could not connect to Roon at ${where}; trying again`);
+      }
+    }
+  }
+
   roon.ws_connect = function (options) {
     let moo = null;
     const onclose = options && options.onclose;
     moo = connect({
       ...options,
       onclose: () => {
-        if (moo) names.delete(moo);
+        if (moo) {
+          names.delete(moo);
+          open.delete(moo);
+        }
         if (onclose) onclose();
       },
     });
+
+    const transport = moo.transport;
+    if (transport) {
+      const onopen = transport.onopen;
+      transport.onopen = function (...args) {
+        open.add(moo);
+        reported.delete(`${transport.host}:${transport.port}`);
+        return onopen && onopen.apply(this, args);
+      };
+      const close = transport.close;
+      if (typeof close === 'function') {
+        transport.close = function (...args) {
+          const result = close.apply(this, args);
+          if (!open.has(moo)) forget(moo, transport);
+          return result;
+        };
+      }
+    }
+
     const send = moo.send_request.bind(moo);
     moo.send_request = function (name, ...args) {
       const callback = args[args.length - 1];
@@ -54,7 +95,7 @@ function trackCoreNames(roon, names = new Map()) {
     };
     return moo;
   };
-  return names;
+  return { names, open };
 }
 
-module.exports = { SEARCH_HINT_MS, connectedCoreCount, roonNotFound, shouldDeferDiscovery, trackCoreNames };
+module.exports = { SEARCH_HINT_MS, roonNotFound, shouldDeferDiscovery, trackCoreConnections };

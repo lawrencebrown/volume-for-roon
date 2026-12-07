@@ -41,7 +41,8 @@ tell application "Finder"
         set background picture of options to file ".background:background.tiff"
         set position of item "Volume for Roon.app" of container window to {150, 170}
         set position of item "Applications" of container window to {450, 170}
-        -- Kept out of view for people who show hidden files.
+        -- Hidden files are not laid out unless Finder shows them. For people
+        -- who show them, keep the folder out of view rather than among the icons.
         set position of item ".background" of container window to {300, 700}
         update without registering applications
         delay 1
