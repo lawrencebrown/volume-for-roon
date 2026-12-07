@@ -1,42 +1,50 @@
 # Volume for Roon
 
-Control Roon from the macOS menu bar. See the current track, change volume, pause playback, or move the queue to another room. You can also start a playlist or a random album.
+Control Roon from your Mac menu bar. See what's playing in each zone, change the volume, mute, pause, or move the music to another room. Search your Roon library and play an artist, album, track or playlist, or start a random album.
 
-Volume for Roon is an independent app and is not affiliated with or endorsed by Roon Labs. It uses the [Roon extension API](https://github.com/RoonLabs/node-roon-api). You need a working Roon Server on your local network.
+**[Download for Mac](https://volume-for-roon.lawrencebrown.eu)** · [Latest release](https://github.com/lawrencebrown/volume-for-roon/releases/latest) · macOS 13.5 or later, Apple silicon and Intel, notarized by Apple
 
-## Install the Mac app
+<img src="docs/menu.png" width="300" alt="The Volume for Roon menu: a zone with its track, volume buttons with the volume between them, mute, pause and transfer, then Open Roon, Library, Random Album and Settings.">
 
-The disk image supports Apple silicon and Intel Macs with macOS 13.5 or later. It includes the playback service and its runtime.
+Volume for Roon is an independent app and is not affiliated with or endorsed by Roon Labs. It uses the [Roon extension API](https://github.com/RoonLabs/node-roon-api). You need Roon Server running on your local network.
+
+## Install
 
 1. Open the disk image and drag **Volume for Roon** to **Applications**.
-2. Open the app from Applications. Allow local network access if macOS asks.
-3. In Roon, open **Settings → Extensions**. Enable **Volume for Roon**.
-4. Click **R** in the Mac menu bar. Open **Settings**, select a fallback zone and save.
-5. Select **Open at login** if you want the app to start when you sign in.
+2. Open the app. A setup window finds Roon, asks you to enable the extension in Roon (**Settings → Extensions**) and to choose a zone. Allow local network access when macOS asks.
+3. Click **R** in the menu bar. Turn on **Open at login** in Settings if you want it to start when you sign in.
 
-If the menu says it can't find Roon, check that Roon Server is running on the same network. Then open **System Settings → Privacy & Security → Local Network**, turn on **Volume for Roon**, and quit and reopen the app. macOS applies this setting only when the app starts.
+To update, replace the old app. Your Roon pairing and settings are kept.
 
-If you previously ran `install.sh`, follow the [migration steps](PROJECT_NOTES.md#move-from-a-source-installation) first.
+If the app can't find Roon, check that Roon Server is running on the same network. Then open **System Settings → Privacy & Security → Local Network**, turn on **Volume for Roon**, and quit and reopen the app. macOS applies this setting only when an app starts.
+
+If you can't see **R**, the menu bar may be full, or an app such as Ice or Bartender may be hiding it. Open Volume for Roon again from Applications for help.
 
 ## Use the menu
 
-- Click the arrows beside the playback controls to see the outputs. Blue identifies the current output.
-- Select another output to move the queue. If that output is playing, select it again to confirm. A transfer can replace the destination queue.
-- Hold the pointer over a long track or artist name to read it.
-- Open **Settings** to change the volume step, check the connection, restart or quit.
+- **Volume:** − and + change the volume by the step set in Settings. The speaker mutes.
+- **Move the music:** click the arrows beside the controls to list the zones, then choose one. If that zone is playing, choose it again to confirm. Moving the music can replace that zone's queue.
+- **Library…** lists your playlists. Type to search your artists, albums and tracks. The arrow keys move through the results, Return plays, and Escape clears the search, then closes the menu.
+- **Random Album…** plays an album picked at random from your library.
+- **Hide a zone:** click a zone's artwork when it hasn't played for a while.
+- **Settings:** the zone used when nothing is playing, the volume step, whether to show the volume number and mute button, whether search includes your streaming services, open at login, the setup guide, Check Connection, Copy Diagnostics, Restart and Quit.
 
-## Local data
+## Privacy
 
-The playback service connects to Roon over the local network. It listens on `127.0.0.1:7878`. Local software can read playback information, zone names and settings. Changes require a local token.
+Volume for Roon has no analytics and makes no internet connections of its own. It talks only to your Roon Server on your local network. Searches are run by Roon; with **Include streaming services** on, Roon also sends them to your streaming services.
 
-The app stores settings, pairing data and recent track information in `~/Library/Application Support/RoonVolume`. Keep this folder private. Check copied diagnostics for device names, file paths and listening information before you share them.
+The app keeps settings, pairing data and recent track information in `~/Library/Application Support/RoonVolume`, and a log in `~/Library/Logs/roon-volume.log`. Copy Diagnostics may include device and zone names; check it before you share it.
 
-To remove the downloaded app, turn off **Open at login**, save, quit and move the app to the Trash. The data folder remains available for a later installation.
+The app runs a small service on `127.0.0.1:7878` that only this Mac can reach. Every request to it needs a private token, so web pages and other people's accounts can't use it. See [SECURITY.md](SECURITY.md).
 
-## Development
+## Uninstall
 
-See the [build and installation guide](PROJECT_NOTES.md). The source installer uses a separate login service. The disk image runs the service with the app.
+Turn off **Open at login** in Settings, quit the app, and move it to the Trash. To remove everything, also delete `~/Library/Application Support/RoonVolume` and `~/Library/Logs/roon-volume.log`, and remove the extension in Roon under **Settings → Extensions**.
+
+## Build from source
+
+See [PROJECT_NOTES.md](PROJECT_NOTES.md) for building, testing and packaging. If you installed an earlier version with `install.sh`, follow its [migration steps](PROJECT_NOTES.md#move-from-a-source-installation) before installing the app.
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE). Roon is a trademark of Roon Labs; this project is not affiliated with Roon Labs.
+MIT. See [LICENSE](LICENSE). The app includes Node.js and Roon's extension libraries; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Roon is a trademark of Roon Labs LLC.

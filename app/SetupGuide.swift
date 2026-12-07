@@ -162,6 +162,11 @@ final class SetupGuideModel: ObservableObject {
         let phase = snapshot.setupPhase
         switch step {
         case .find:
+            // The helper restarted and forgot the search: ask it again.
+            if hasAskedToSearch, phase == .waitingToSearch {
+                startSearching()
+                return
+            }
             guard hasAskedToSearch, phase == .waitingForEnable || snapshot.paired else { return }
             confirm(.found, then: snapshot.paired ? .zone : .enable)
         case .enable:
@@ -819,6 +824,8 @@ enum MenuNotice: Equatable {
     case unreachable(minutes: Int?)
     case disabledInRoon
     case zoneMissing(name: String?, zones: [ZoneChoice])
+    // The app's own helper is not answering, so nothing can reach Roon.
+    case helperUnavailable
 
     // Problems after setup wait a moment, so a brief reconnect does not flash a banner.
     static let unreachableDelay = 15
@@ -858,6 +865,7 @@ struct MenuNoticeActions {
     var openRoon: @MainActor () -> Void = {}
     var chooseZone: @MainActor (String) -> Void = { _ in }
     var showGuide: @MainActor () -> Void = {}
+    var restartHelper: @MainActor () -> Void = {}
 }
 
 struct MenuNoticeView: View {
@@ -878,6 +886,11 @@ struct MenuNoticeView: View {
                         Button("Local Network Settings") { RoonLink.openLocalNetworkSettings() }
                             .buttonStyle(.link)
                     }
+                }
+            case .helperUnavailable:
+                NoticeBanner(symbol: "exclamationmark.triangle.fill", tint: .orange, title: "Volume for Roon isn’t responding",
+                             message: "Its background service stopped. Restart it to reconnect to Roon.") {
+                    Button("Restart", action: actions.restartHelper)
                 }
             case .disabledInRoon:
                 NoticeBanner(symbol: "puzzlepiece.extension", tint: .accentColor, title: "Turned off in Roon",

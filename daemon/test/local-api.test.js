@@ -3,7 +3,7 @@
 const http = require('http');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { isAuthorizedRequest, isLoopbackHost, safeTokenEqual } = require('../lib/local-api');
+const { decodePathSegment, isAuthorizedRequest, isLoopbackHost, safeTokenEqual } = require('../lib/local-api');
 
 test('compares local API tokens without accepting partial values', () => {
   assert.equal(safeTokenEqual('secret-token', 'secret-token'), true);
@@ -20,7 +20,7 @@ test('accepts only loopback Host headers', () => {
   assert.equal(isLoopbackHost(undefined), false);
 });
 
-test('allows reads and protects state-changing HTTP requests', async t => {
+test('requires the token for every request except the health check', async t => {
   const server = http.createServer((req, res) => {
     res.statusCode = isAuthorizedRequest(req, 'secret-token') ? 200 : 401;
     res.end();
@@ -29,18 +29,28 @@ test('allows reads and protects state-changing HTTP requests', async t => {
   t.after(() => server.close());
   const address = server.address();
   const baseURL = `http://127.0.0.1:${address.port}`;
+  const token = { 'X-Roon-Volume-Token': 'secret-token' };
 
-  assert.equal((await fetch(baseURL)).status, 200);
-  assert.equal((await fetch(baseURL, { method: 'POST' })).status, 401);
-  assert.equal((await fetch(baseURL, {
-    method: 'POST',
-    headers: { 'X-Roon-Volume-Token': 'secret-token' },
-  })).status, 200);
+  assert.equal((await fetch(`${baseURL}/health`)).status, 200);
+  assert.equal((await fetch(`${baseURL}/health?x=1`)).status, 200);
+  assert.equal((await fetch(`${baseURL}/status`)).status, 401);
+  assert.equal((await fetch(`${baseURL}/search?q=ab`)).status, 401);
+  assert.equal((await fetch(`${baseURL}/image/abc`)).status, 401);
+  assert.equal((await fetch(`${baseURL}/health`, { method: 'POST' })).status, 401);
+  assert.equal((await fetch(`${baseURL}/status`, { headers: token })).status, 200);
+  assert.equal((await fetch(`${baseURL}/up`, { method: 'POST' })).status, 401);
+  assert.equal((await fetch(`${baseURL}/up`, { method: 'POST', headers: token })).status, 200);
   const rebound = await new Promise((resolve, reject) => {
-    http.get({ host: '127.0.0.1', port: address.port, headers: { Host: 'attacker.example' } }, res => {
+    http.get({ host: '127.0.0.1', port: address.port, path: '/health', headers: { Host: 'attacker.example' } }, res => {
       res.resume();
       resolve(res.statusCode);
     }).on('error', reject);
   });
   assert.equal(rebound, 401);
+});
+
+test('decodes path segments without throwing on malformed escapes', () => {
+  assert.equal(decodePathSegment('Living%20Room'), 'Living Room');
+  assert.equal(decodePathSegment('%'), null);
+  assert.equal(decodePathSegment('%E0%A4%A'), null);
 });

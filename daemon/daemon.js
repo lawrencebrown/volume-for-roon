@@ -10,7 +10,7 @@ const RoonApiTransport = require('node-roon-api-transport');
 const RoonApiImage = require('node-roon-api-image');
 const RoonApiBrowse = require('node-roon-api-browse');
 const { roonNotFound, shouldDeferDiscovery, trackCoreConnections } = require('./lib/discovery');
-const { isAuthorizedRequest } = require('./lib/local-api');
+const { decodePathSegment, hasValidToken, isAuthorizedRequest } = require('./lib/local-api');
 const { numberOrNull, relativeVolumeChange, volumeOutputs, eachOutput } = require('./lib/volume');
 const { plainBrowseText } = require('./lib/browse-text');
 const { searchLibraryIndex } = require('./lib/library-search');
@@ -558,43 +558,75 @@ function sendZoneArtwork(res, identifier, expectedImageKey = null) {
   if (expectedImageKey && expectedImageKey !== imageKey) {
     return respond(res, 409, { error: 'Artwork changed' });
   }
-  imageService.get_image(
-    imageKey,
-    { scale: 'fit', width: 144, height: 144, format: 'image/jpeg' },
-    function (err, contentType, body) {
-      if (err || !body) return respond(res, 503, { error: 'Failed to fetch art' });
-      res.writeHead(200, {
-        'Content-Type': contentType || 'image/jpeg',
-        'Content-Length': body.length,
-        'Cache-Control': 'no-store',
-        'X-Roon-Image-Key': imageKey,
-      });
-      res.end(body);
-    }
-  );
+  const headerKey = safeImageKey(imageKey);
+  getRoonImage(imageKey, { scale: 'fit', width: 144, height: 144, format: 'image/jpeg' }).then(image => {
+    res.writeHead(200, {
+      'Content-Type': image.contentType,
+      'Content-Length': image.body.length,
+      'Cache-Control': 'no-store',
+      ...(headerKey ? { 'X-Roon-Image-Key': headerKey } : {}),
+    });
+    res.end(image.body);
+  }).catch(() => respond(res, 503, { error: 'Failed to fetch art' }));
+}
+
+// Roon answers browse and image requests in well under a second. If the Core
+// stays connected but never answers one, give up so queued searches and image
+// slots are not held forever.
+const ROON_REQUEST_TIMEOUT_MS = 15000;
+
+function withRoonTimeout(start, what) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Roon did not answer the ${what} request`)), ROON_REQUEST_TIMEOUT_MS);
+    start(
+      value => { clearTimeout(timer); resolve(value); },
+      error => { clearTimeout(timer); reject(error); },
+    );
+  });
 }
 
 function browseLevel(opts) {
-  return new Promise((resolve, reject) => {
-    if (!browseService) return reject(new Error('Roon browse service not connected'));
+  if (!browseService) return Promise.reject(new Error('Roon browse service not connected'));
+  return withRoonTimeout((resolve, reject) => {
     browseService.browse(opts, (err, body) => {
       if (err) return reject(new Error(`Roon browse error: ${err}`));
       resolve(body || {});
     });
-  });
+  }, 'browse');
 }
 
 function loadBrowsePage(hierarchy, offset, count, level, sessionKey) {
-  return new Promise((resolve, reject) => {
-    if (!browseService) return reject(new Error('Roon browse service not connected'));
-    const opts = { hierarchy, offset, count };
-    if (level !== undefined) opts.level = level;
-    if (sessionKey) opts.multi_session_key = sessionKey;
+  if (!browseService) return Promise.reject(new Error('Roon browse service not connected'));
+  const opts = { hierarchy, offset, count };
+  if (level !== undefined) opts.level = level;
+  if (sessionKey) opts.multi_session_key = sessionKey;
+  return withRoonTimeout((resolve, reject) => {
     browseService.load(opts, (err, body) => {
       if (err) return reject(new Error(`Roon load error: ${err}`));
       resolve(body || {});
     });
-  });
+  }, 'load');
+}
+
+// Image keys and content types come from whatever answered as a Core on the
+// network. Only pass on values that are safe to put in a response header.
+function safeImageKey(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9]{1,128}$/.test(value) ? value : null;
+}
+
+function safeImageType(value) {
+  return typeof value === 'string' && /^image\/[a-z0-9.+-]{1,40}$/i.test(value) ? value : 'image/jpeg';
+}
+
+// Gets one image from Roon, with the same timeout as browse requests.
+function getRoonImage(imageKey, options) {
+  if (!imageService) return Promise.reject(new Error('Roon image service not connected'));
+  return withRoonTimeout((resolve, reject) => {
+    imageService.get_image(imageKey, options, (err, contentType, body) => {
+      if (err || !body) return reject(new Error('Failed to fetch image'));
+      resolve({ contentType: safeImageType(contentType), body });
+    });
+  }, 'image');
 }
 
 async function loadBrowseItems(hierarchy, level, sessionKey) {
@@ -669,7 +701,13 @@ async function playlistActions(name, zoneOrOutputId = targetOutput?.output_id ||
   return { playlist, selected, actions };
 }
 
-async function playPlaylist(name, { zoneIdentifier = null } = {}) {
+// Playlists and random albums share browse positions with each other, so
+// they run in the same queue as searches.
+function playPlaylist(name, options) {
+  return inSearchSession(() => playPlaylistNow(name, options));
+}
+
+async function playPlaylistNow(name, { zoneIdentifier = null } = {}) {
   const playbackZone = zoneIdentifier ? findZone(zoneIdentifier) : targetZone;
   const playbackOutput = playbackZone ? preferredOutput(playbackZone) : targetOutput;
   const zoneOrOutputId = playbackOutput?.output_id || playbackZone?.zone_id;
@@ -803,18 +841,21 @@ function playSearchResult({ query, section, index, title, zoneIdentifier = null 
 // The library's artists and albums, kept in memory so searching them is
 // instant and never reaches streaming services. Refreshed in the background.
 const LIBRARY_SESSION = 'library-search';
+// The index has its own browse session, so loading a large library does not
+// hold up searches and plays in the queue.
+const LIBRARY_INDEX_SESSION = 'library-index';
 const LIBRARY_HIERARCHIES = { Artists: 'artists', Albums: 'albums' };
 const LIBRARY_INDEX_MAX_AGE_MS = 10 * 60 * 1000;
 let libraryIndex = null;
 let libraryIndexLoading = null;
 
 async function loadLibraryList(hierarchy) {
-  const root = await browseLevel({ hierarchy, pop_all: true, multi_session_key: LIBRARY_SESSION });
+  const root = await browseLevel({ hierarchy, pop_all: true, multi_session_key: LIBRARY_INDEX_SESSION });
   const level = root.list?.level;
   const total = root.list?.count ?? 0;
   const items = [];
   for (let offset = 0; offset < total; offset += 100) {
-    const page = await loadBrowsePage(hierarchy, offset, 100, level, LIBRARY_SESSION);
+    const page = await loadBrowsePage(hierarchy, offset, 100, level, LIBRARY_INDEX_SESSION);
     (page.items || []).forEach((item, position) => {
       if (!item?.title || !item.item_key || item.hint === 'header') return;
       items.push({
@@ -830,11 +871,11 @@ async function loadLibraryList(hierarchy) {
 
 function refreshLibraryIndex() {
   if (!libraryIndexLoading) {
-    libraryIndexLoading = inSearchSession(async () => ({
+    libraryIndexLoading = (async () => ({
       artists: await loadLibraryList('artists'),
       albums: await loadLibraryList('albums'),
       loadedAt: Date.now(),
-    })).then(index => {
+    }))().then(index => {
       libraryIndex = index;
       console.log(`[search] library index: ${index.artists.length} artists, ${index.albums.length} albums`);
       return index;
@@ -900,19 +941,15 @@ function fetchImage(imageKey, size) {
       imageFetches -= 1;
       imageWaiters.shift()?.();
     };
-    if (!imageService) {
+    getRoonImage(imageKey, { scale: 'fill', width: size, height: size, format: 'image/jpeg' }).then(image => {
       finish();
-      return reject(new Error('Roon image service not connected'));
-    }
-    imageService.get_image(imageKey, { scale: 'fill', width: size, height: size, format: 'image/jpeg' },
-      (err, contentType, body) => {
-        finish();
-        if (err || !body) return reject(new Error('Failed to fetch image'));
-        const image = { contentType: contentType || 'image/jpeg', body };
-        imageCache.set(cacheKey, image);
-        while (imageCache.size > IMAGE_CACHE_LIMIT) imageCache.delete(imageCache.keys().next().value);
-        resolve(image);
-      });
+      imageCache.set(cacheKey, image);
+      while (imageCache.size > IMAGE_CACHE_LIMIT) imageCache.delete(imageCache.keys().next().value);
+      resolve(image);
+    }, error => {
+      finish();
+      reject(error);
+    });
   })).finally(() => imageRequests.delete(cacheKey));
   imageRequests.set(cacheKey, request);
   return request;
@@ -939,7 +976,11 @@ async function attachThumbnails(sections) {
   return copies;
 }
 
-async function playRandomAlbum({ zoneIdentifier = null } = {}) {
+function playRandomAlbum(options) {
+  return inSearchSession(() => playRandomAlbumNow(options));
+}
+
+async function playRandomAlbumNow({ zoneIdentifier = null } = {}) {
   const playbackZone = zoneIdentifier ? findZone(zoneIdentifier) : targetZone;
   const playbackOutput = playbackZone ? preferredOutput(playbackZone) : targetOutput;
   const zoneOrOutputId = playbackOutput?.output_id || playbackZone?.zone_id;
@@ -995,12 +1036,15 @@ function respond(res, statusCode, obj) {
 }
 
 function readBody(req, callback) {
-  let body = '';
+  const chunks = [];
+  let length = 0;
   req.on('data', chunk => {
-    body += chunk;
-    if (body.length > 1024 * 1024) req.destroy();
+    chunks.push(chunk);
+    length += chunk.length;
+    if (length > 1024 * 1024) req.destroy();
   });
   req.on('end', () => {
+    const body = Buffer.concat(chunks).toString('utf8');
     try {
       callback(null, body ? JSON.parse(body) : {});
     } catch (err) {
@@ -1009,7 +1053,18 @@ function readBody(req, callback) {
   });
 }
 
+// A request that throws gets a 500 instead of stopping the service.
 const server = http.createServer((req, res) => {
+  try {
+    handleRequest(req, res);
+  } catch (err) {
+    console.error('[http] request failed:', err.message);
+    if (!res.headersSent) respond(res, 500, { error: 'Internal error' });
+    else res.destroy();
+  }
+});
+
+function handleRequest(req, res) {
   const url = req.url.split('?')[0];
 
   if (!isAuthorizedRequest(req, apiToken)) {
@@ -1017,14 +1072,12 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'GET' && url === '/health') {
-    return respond(res, 200, {
-      ok: true,
-      version: VERSION,
-      uptime_seconds: Math.round(process.uptime()),
-      settings_path: SETTINGS_PATH,
-      roon_state_path: ROON_STATE_PATH,
-      log_path: LOG_PATH,
-    });
+    const health = { ok: true, version: VERSION, uptime_seconds: Math.round(process.uptime()) };
+    // File locations only for the app, which holds the token.
+    if (hasValidToken(req, apiToken)) {
+      Object.assign(health, { settings_path: SETTINGS_PATH, roon_state_path: ROON_STATE_PATH, log_path: LOG_PATH });
+    }
+    return respond(res, 200, health);
   }
 
   if (req.method === 'GET' && url === '/status') return respond(res, 200, statusPayload());
@@ -1032,15 +1085,16 @@ const server = http.createServer((req, res) => {
   if (req.method === 'GET' && url === '/settings') return respond(res, 200, safeSettings());
 
   if (req.method === 'GET' && url === '/playlists') {
-    return findPlaylist('').then(({ playlists }) => {
+    return inSearchSession(() => findPlaylist('')).then(({ playlists }) => {
       respond(res, 200, { playlists: playlists.map(item => ({ title: item.title, hint: item.hint || null })) });
     }).catch(err => respond(res, 503, { error: err.message }));
   }
 
   const playlistInspectMatch = url.match(/^\/playlist-actions\/(.+)$/);
   if (req.method === 'GET' && playlistInspectMatch) {
-    const name = decodeURIComponent(playlistInspectMatch[1]);
-    return playlistActions(name).then(result => {
+    const name = decodePathSegment(playlistInspectMatch[1]);
+    if (name === null) return respond(res, 400, { error: 'Invalid playlist name' });
+    return inSearchSession(() => playlistActions(name)).then(result => {
       respond(res, 200, {
         playlist: result.playlist.title,
         selected_action: result.selected.action,
@@ -1058,7 +1112,8 @@ const server = http.createServer((req, res) => {
 
   const playlistPlayMatch = url.match(/^\/play-playlist\/(.+)$/);
   if (req.method === 'POST' && playlistPlayMatch) {
-    const name = decodeURIComponent(playlistPlayMatch[1]);
+    const name = decodePathSegment(playlistPlayMatch[1]);
+    if (name === null) return respond(res, 400, { error: 'Invalid playlist name' });
     const searchParams = new URL(req.url, 'http://localhost').searchParams;
     const zoneIdentifier = searchParams.get('zone');
     return playPlaylist(name, { zoneIdentifier }).then(result => {
@@ -1077,7 +1132,8 @@ const server = http.createServer((req, res) => {
       play({ ...body, zoneIdentifier })
         .then(result => respond(res, 200, result))
         .catch(error => {
-          console.log('[search] could not play:', error.message);
+          // The message can name what was searched for, so keep it out of the log.
+          console.log(`[search] could not play a ${body.section.toLowerCase()} result`);
           respond(res, 503, { error: error.message });
         });
     });
@@ -1131,7 +1187,8 @@ const server = http.createServer((req, res) => {
 
   const zoneControlMatch = url.match(/^\/zone\/([^/]+)\/(playpause|down|mute|up)$/);
   if (req.method === 'POST' && zoneControlMatch) {
-    const identifier = decodeURIComponent(zoneControlMatch[1]);
+    const identifier = decodePathSegment(zoneControlMatch[1]);
+    if (identifier === null) return respond(res, 400, { error: 'Invalid zone' });
     const action = zoneControlMatch[2];
     return controlZone(identifier, action, (err, data) => respond(res, err ? 503 : 200, err || data));
   }
@@ -1184,7 +1241,9 @@ const server = http.createServer((req, res) => {
   const zoneArtMatch = url.match(/^\/zone-art\/([^/]+)$/);
   if (zoneArtMatch) {
     const expectedImageKey = new URL(req.url, 'http://localhost').searchParams.get('image_key');
-    return sendZoneArtwork(res, decodeURIComponent(zoneArtMatch[1]), expectedImageKey);
+    const identifier = decodePathSegment(zoneArtMatch[1]);
+    if (identifier === null) return respond(res, 400, { error: 'Invalid zone' });
+    return sendZoneArtwork(res, identifier, expectedImageKey);
   }
 
   if (url === '/volume') {
@@ -1213,25 +1272,21 @@ const server = http.createServer((req, res) => {
   }
 
   if (url === '/art') {
-    if (!imageService || !targetNowPlaying || !targetNowPlaying.image_key) {
-      return respond(res, 404, { error: 'No art available' });
-    }
-    imageService.get_image(
-      targetNowPlaying.image_key,
-      { scale: 'fit', width: 144, height: 144, format: 'image/jpeg' },
-      function (err, contentType, body) {
-        if (err || !body) return respond(res, 503, { error: 'Failed to fetch art' });
-        res.writeHead(200, {
-          'Content-Type': contentType || 'image/jpeg',
-          'Content-Length': body.length,
-        });
-        res.end(body);
-      }
-    );
-    return;
+    if (!targetZone) return respond(res, 404, { error: 'No art available' });
+    return sendZoneArtwork(res, targetZone.zone_id);
   }
 
   respond(res, 404, { error: 'Unknown endpoint' });
+}
+
+// Log anything that would otherwise stop the service silently. The app starts
+// a new copy on its next check.
+process.on('uncaughtException', err => {
+  console.error('[daemon] unexpected error:', err.stack || err.message);
+  process.exit(1);
+});
+process.on('unhandledRejection', err => {
+  console.error('[daemon] unhandled rejection:', err?.stack || err);
 });
 
 server.on('error', err => {

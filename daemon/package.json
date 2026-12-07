@@ -1,6 +1,6 @@
 {
   "name": "roon-volume-daemon",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "private": true,
   "license": "MIT",
   "description": "Roon volume control daemon for macOS",

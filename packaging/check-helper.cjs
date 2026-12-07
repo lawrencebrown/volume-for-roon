@@ -30,12 +30,17 @@ if (process.argv[3] === '--app-managed') {
   });
 }
 
-async function readJSON(url) {
-  const [response] = await once(http.get(url), 'response');
-  assert.equal(response.statusCode, 200);
+async function request(url, headers = {}) {
+  const [response] = await once(http.get(url, { headers }), 'response');
   let body = '';
   for await (const chunk of response) body += chunk;
-  return JSON.parse(body);
+  return { statusCode: response.statusCode, body };
+}
+
+async function readJSON(url, headers) {
+  const response = await request(url, headers);
+  assert.equal(response.statusCode, 200);
+  return JSON.parse(response.body);
 }
 
 async function check() {
@@ -52,12 +57,18 @@ async function check() {
     const health = await readJSON(base + '/health');
     assert.equal(health.version, require(path.join(service, 'package.json')).version);
     assert.equal(health.ok, true);
-    const status = await readJSON(base + '/status');
+    assert.equal(health.settings_path, undefined, 'health without the token must not list file paths');
+    const tokenPath = path.join(directory, 'Library/Application Support/RoonVolume/api-token');
+    const auth = { 'X-Roon-Volume-Token': fs.readFileSync(tokenPath, 'utf8').trim() };
+    assert.equal((await request(base + '/status')).statusCode, 401, 'status must need the token');
+    // A malformed escape is refused without stopping the service.
+    assert.equal((await request(base + '/zone-art/%', auth)).statusCode, 400);
+    const status = await readJSON(base + '/status', auth);
     assert.equal(status.paired, false);
     assert.equal(status.needs_setup, true);
     child.stdin.end();
     assert.deepEqual(await exited, [0, null]);
-    console.log('Packaged helper passed startup, first-run status and shutdown checks.');
+    console.log('Packaged helper passed startup, token, first-run status and shutdown checks.');
   } finally {
     if (child.exitCode === null) child.kill();
     fs.rmSync(directory, { recursive: true, force: true });

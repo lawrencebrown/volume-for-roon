@@ -33,18 +33,30 @@ func encodedURLComponent(_ value: String) -> String {
     return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
 }
 
-func daemonRequest(_ path: String, method: String = "GET", body: [String: Any]? = nil,
-                   timeout: TimeInterval = 2) async -> [String: Any]? {
-    guard let url = URL(string: "\(daemonBaseURL)\(path)") else { return nil }
-    var request = URLRequest(url: url)
-    request.httpMethod = method
-    request.timeoutInterval = timeout
+// The journey simulator stands in for Roon. Launched that way, the app leaves
+// the real helper, login item and saved settings alone.
+let isSimulatorLaunch = CommandLine.arguments.contains("--simulate")
+    || CommandLine.arguments.contains("--simulate-export")
 
+// A request to the helper carrying the private token, which every request but
+// /health needs. Nil while simulating.
+func daemonURLRequest(_ url: URL, timeout: TimeInterval) -> URLRequest? {
+    guard !isSimulatorLaunch else { return nil }
+    var request = URLRequest(url: url)
+    request.timeoutInterval = timeout
     if let token = try? String(contentsOfFile: daemonTokenPath, encoding: .utf8)
         .trimmingCharacters(in: .whitespacesAndNewlines),
        !token.isEmpty {
         request.setValue(token, forHTTPHeaderField: "X-Roon-Volume-Token")
     }
+    return request
+}
+
+func daemonRequest(_ path: String, method: String = "GET", body: [String: Any]? = nil,
+                   timeout: TimeInterval = 2) async -> [String: Any]? {
+    guard let url = URL(string: "\(daemonBaseURL)\(path)"),
+          var request = daemonURLRequest(url, timeout: timeout) else { return nil }
+    request.httpMethod = method
 
     if let body {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -135,6 +147,7 @@ func runProcess(_ launchPath: String, _ arguments: [String]) -> Bool {
 
 @discardableResult
 func setOpenAtLogin(_ enabled: Bool) -> Bool {
+    guard !isSimulatorLaunch else { return true }
     let service = SMAppService.mainApp
     do {
         if enabled, service.status != .enabled, service.status != .requiresApproval {
@@ -670,7 +683,8 @@ final class SearchArtwork {
             for attempt in 0..<2 where image == nil {
                 if attempt > 0 { try? await Task.sleep(nanoseconds: 400_000_000) }
                 guard let url = URL(string: "\(daemonBaseURL)/image/\(key)?size=\(Self.pixelSize)"),
-                      let (data, response) = try? await session.data(from: url),
+                      let request = daemonURLRequest(url, timeout: 5),
+                      let (data, response) = try? await session.data(for: request),
                       (response as? HTTPURLResponse)?.statusCode == 200 else { continue }
                 image = NSImage(data: data)
             }
@@ -1157,6 +1171,43 @@ final class MenuPopoverContainerView: NSView {
     }
 }
 
+// What VoiceOver reads for a zone row, whose text is drawn rather than made of
+// views: "Kitchen: Pink Moon by Nick Drake, volume 42%". It reads the
+// container's current zones, so it stays right as the menu updates in place.
+final class ZoneSummaryAccessibilityView: NSView {
+    weak var container: MenuPopoverContainerView?
+    var zoneIdentifier = ""
+
+    private var zone: CompactZoneDisplay? {
+        container?.zones.first { $0.identifier == zoneIdentifier }
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .staticText }
+
+    override func accessibilityLabel() -> String? {
+        guard let zone else { return nil }
+        let name = zone.name.hasSuffix(":") ? String(zone.name.dropLast()) : zone.name
+        var parts = ["\(name): \(zone.track)" + (zone.artist.isEmpty ? "" : " by \(zone.artist)")]
+        if !zone.volume.isEmpty { parts.append("volume \(zone.volume)") }
+        if let pending = zone.pendingText { parts.append(pending) }
+        return parts.joined(separator: ", ")
+    }
+
+    // Hiding a zone is a click on its artwork; offer it to VoiceOver too.
+    override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        guard zone?.canHide == true else { return nil }
+        return [NSAccessibilityCustomAction(name: "Hide") { [weak self] in
+            guard let self else { return false }
+            self.container?.onHideZone?(self.zoneIdentifier)
+            return true
+        }]
+    }
+
+    // Clicks pass through to the drawn row underneath.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 final class MenuSymbolButton: ZoneControlButton {
     override func draw(_ dirtyRect: NSRect) {
         guard controlAction == .volumeDown || controlAction == .volumeUp else {
@@ -1577,7 +1628,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
     }
 
     func restart() {
-        guard !isSaving, !isRestarting else { return }
+        guard !isSaving, !isRestarting, !isSimulatorLaunch else { return }
         isRestarting = true
         feedback = "Restarting…"
         Task {
@@ -1640,6 +1691,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     var artworkImagesByKey: [String: NSImage] = [:]
     var artworkKeyOrder: [String] = []
     var pendingArtworkKeys: [String: String] = [:]
+    // Artwork that could not be loaded, by zone, so it is retried after a while.
+    var failedArtworkKeys: [String: (key: String, at: Date)] = [:]
     var controlledZone: RoonZoneSnapshot?
     var playingZones: [RoonZoneSnapshot] = []
     var availableZones: [RoonZoneSnapshot] = []
@@ -1661,6 +1714,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     private weak var compactPlaylistScrollView: PlaylistScrollView?
     var isCompactRandomAlbumZoneChoiceVisible = false
     var hiddenCompactZoneIDs = Set(UserDefaults.standard.stringArray(forKey: hiddenCompactZoneIDsKey) ?? [])
+
+    private func saveHiddenCompactZoneIDs() {
+        guard !isSimulatorLaunch else { return }
+        UserDefaults.standard.set(Array(hiddenCompactZoneIDs), forKey: hiddenCompactZoneIDsKey)
+    }
     var compactStatusAnimationTimer: Timer?
     var compactStatusAnimationTick = 0
     var isPendingStatusPollScheduled = false
@@ -1668,6 +1726,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     var showMuteControl = userDefaultBool(showMuteControlKey, default: true)
     var pollTimer: Timer?
     var isPolling = false
+    var isPollRequestedAgain = false
+    var consecutiveStatusFailures = 0
     var hasRequestedDaemonStart = false
     var hasSyncedOpenAtLogin = false
     var setupGuideController: SetupGuideWindowController?
@@ -1707,6 +1767,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         pollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             self?.pollStatus()
         }
+        // Let macOS group the checks with other work, which saves power.
+        pollTimer?.tolerance = 1
 
         NotificationCenter.default.addObserver(
             self,
@@ -1743,7 +1805,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
 
     private func pollStatus() {
         Task { @MainActor in
-            guard !self.isPolling else { return }
+            guard !self.isPolling else {
+                self.isPollRequestedAgain = true
+                return
+            }
             self.isPolling = true
             defer { self.isPolling = false }
 
@@ -1755,12 +1820,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                     self.transferFailed = true
                     self.rebuildCompactPopoverContent()
                 }
-                self.statusMessage = "Daemon unavailable"
+                self.setStatusMessage("Daemon unavailable")
                 self.requestDaemonStartIfNeeded()
+                // After a few missed checks, say so instead of showing old state.
+                self.consecutiveStatusFailures += 1
+                if self.consecutiveStatusFailures >= 3 {
+                    self.isRoonReady = false
+                    self.applyMenuNotice(.helperUnavailable)
+                }
+                self.pollAgainIfRequested()
                 return
             }
+            self.consecutiveStatusFailures = 0
+            self.hasRequestedDaemonStart = false
             self.ingestStatus(status)
+            self.pollAgainIfRequested()
         }
+    }
+
+    // A refresh asked for during a check runs once that check is done, so the
+    // result of a click is not lost behind an answer from before it.
+    private func pollAgainIfRequested() {
+        guard isPollRequestedAgain else { return }
+        isPollRequestedAgain = false
+        DispatchQueue.main.async { [weak self] in self?.pollStatus() }
+    }
+
+    private func setStatusMessage(_ message: String) {
+        if statusMessage != message { statusMessage = message }
     }
 
     @MainActor func ingestStatus(_ status: [String: Any]) {
@@ -1784,7 +1871,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                     let keepsListOpen = self.isSystemPanelVisible && self.transferSource == move.source
                     self.compactZoneOrder = move.replacingSource(in: pending.order)
                     self.hiddenCompactZoneIDs.remove(move.destination)
-                    UserDefaults.standard.set(Array(self.hiddenCompactZoneIDs), forKey: hiddenCompactZoneIDsKey)
+                    saveHiddenCompactZoneIDs()
                     // Like the system output pickers, keep the list open and move the
                     // current mark. The header and the list update in the same pass.
                     self.transferSource = keepsListOpen ? move.destination : nil
@@ -1812,7 +1899,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 }
             }
             self.reconcileCompactPendingStatuses()
-            self.statusMessage = self.describeStatus(snapshot)
+            self.setStatusMessage(self.describeStatus(snapshot))
             self.refreshNowPlayingIfNeeded()
             self.updateCompactPopoverVolume()
             self.schedulePendingStatusPollIfNeeded()
@@ -1834,7 +1921,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         if !SetupGuide.isCompleted, snapshot.setupPhase == .ready, setupGuideController?.isVisible != true {
             SetupGuide.isCompleted = true
         }
-        let notice = MenuNotice.make(for: snapshot, guideCompleted: SetupGuide.isCompleted)
+        applyMenuNotice(MenuNotice.make(for: snapshot, guideCompleted: SetupGuide.isCompleted))
+        simulatorWindows?.updatePreview()
+    }
+
+    @MainActor private func applyMenuNotice(_ notice: MenuNotice?) {
         if notice != menuNotice {
             menuNotice = notice
             noticeHeight = notice.map(menuNoticeHeight) ?? 0
@@ -1844,7 +1935,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             isMenuBarBadged = notice != nil
             makeMenuBarImage()
         }
-        simulatorWindows?.updatePreview()
     }
 
     @MainActor func showSetupGuide(resume: Bool = false) {
@@ -1915,6 +2005,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 guard let self else { return }
                 if self.isSystemPanelVisible { self.compactPanelContentView?.window?.close() }
                 self.showSetupGuide(resume: true)
+            },
+            restartHelper: { [weak self] in
+                PlaybackService.shared.stop()
+                self?.hasRequestedDaemonStart = false
+                self?.consecutiveStatusFailures = 0
+                // Give the old helper a moment to free its port.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    self?.requestDaemonStartIfNeeded()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self?.pollStatus() }
+                }
             }
         )
     }
@@ -2050,7 +2150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             guard let identifier = zone.identifier,
                   let imageKey = zone.imageKey,
                   !imageKey.isEmpty else { return true }
-            return zoneArtworkKeys[identifier] == imageKey
+            return zoneArtworkKeys[identifier] == imageKey || failedArtworkKeys[identifier]?.key == imageKey
         }
         guard hasAllArtwork else { return }
         updateCompactZoneViews(with: zones)
@@ -2072,6 +2172,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 continue
             }
             guard zoneArtworkKeys[identifier] != imageKey else { continue }
+            if let failure = failedArtworkKeys[identifier], failure.key == imageKey,
+               Date().timeIntervalSince(failure.at) < 30 { continue }
             if let cachedImage = artworkImagesByKey[imageKey] {
                 zoneArtworkImages[identifier] = cachedImage
                 zoneArtworkKeys[identifier] = imageKey
@@ -2085,10 +2187,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 var components = URLComponents(string: "\(daemonBaseURL)/zone-art/\(encodedIdentifier)")
                 components?.queryItems = [URLQueryItem(name: "image_key", value: imageKey)]
                 guard let url = components?.url,
-                      let (data, _) = try? await daemonSession.data(from: url),
+                      let request = daemonURLRequest(url, timeout: 2),
+                      let (data, _) = try? await daemonSession.data(for: request),
                       let image = NSImage(data: data) else {
+                    // Note the failure, so a zone whose artwork Roon cannot supply
+                    // does not hold back the menu's live updates. Try again later.
                     if self.pendingArtworkKeys[identifier] == imageKey {
                         self.pendingArtworkKeys.removeValue(forKey: identifier)
+                        self.failedArtworkKeys[identifier] = (imageKey, Date())
+                        self.updateCompactPopoverVolume()
                     }
                     return
                 }
@@ -2105,6 +2212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 self.pendingArtworkKeys.removeValue(forKey: identifier)
                 self.zoneArtworkKeys[identifier] = imageKey
                 self.zoneArtworkImages[identifier] = image
+                self.failedArtworkKeys.removeValue(forKey: identifier)
                 self.updateCompactPopoverVolume()
             }
         }
@@ -2115,6 +2223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         zoneArtworkImages = zoneArtworkImages.filter { availableIDs.contains($0.key) }
         zoneArtworkKeys = zoneArtworkKeys.filter { availableIDs.contains($0.key) }
         pendingArtworkKeys = pendingArtworkKeys.filter { availableIDs.contains($0.key) }
+        failedArtworkKeys = failedArtworkKeys.filter { availableIDs.contains($0.key) }
     }
 
     @objc private func appearanceChanged() {
@@ -2438,7 +2547,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         let nextHiddenIDs = hiddenCompactZoneIDs.subtracting(protectedIDs)
         guard nextHiddenIDs != hiddenCompactZoneIDs else { return }
         hiddenCompactZoneIDs = nextHiddenIDs
-        UserDefaults.standard.set(Array(hiddenCompactZoneIDs), forKey: hiddenCompactZoneIDsKey)
+        saveHiddenCompactZoneIDs()
     }
 
     private func updateCompactZoneOrder(transferredFromZoneIDs: Set<String>) {
@@ -2627,6 +2736,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 addTransferButton(source, name: zoneName, rowY: rowY, in: container)
             }
             let display = compactZoneDisplay(zone)
+            let summary = ZoneSummaryAccessibilityView(
+                frame: NSRect(x: 15, y: rowY + 22, width: container.bounds.width - 30, height: 52)
+            )
+            summary.container = container
+            summary.zoneIdentifier = identifier
+            container.addSubview(summary)
             for (slot, control) in zoneControls(zone).enumerated() {
                 let size = PlaybackGrid.diameter
                 let frame = NSRect(x: display.controlCenter(slot) - size / 2, y: rowY, width: size, height: size)
@@ -2720,7 +2835,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     private func hideCompactZone(_ identifier: String) {
         guard !identifier.isEmpty else { return }
         hiddenCompactZoneIDs.insert(identifier)
-        UserDefaults.standard.set(Array(hiddenCompactZoneIDs), forKey: hiddenCompactZoneIDsKey)
+        saveHiddenCompactZoneIDs()
         rebuildCompactPopoverContent()
     }
 
@@ -3068,7 +3183,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         isLoadingCompactPlaylists = true
         compactPlaylistLoadFailed = false
         Task { @MainActor in
-            let response = await daemonRequest("/playlists")
+            let response = await daemonRequest("/playlists", timeout: 15)
             var seen = Set<String>()
             let playlists = (response?["playlists"] as? [[String: Any]] ?? []).compactMap { item -> String? in
                 guard let rawTitle = item["title"] as? String else { return nil }
@@ -3194,9 +3309,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 var body: [String: Any] = ["query": query, "section": result.section, "source": result.source,
                                            "index": result.index, "title": result.title]
                 if let zoneIdentifier { body["zone"] = zoneIdentifier }
-                response = await daemonRequest("/play-search-result", method: "POST", body: body, timeout: 10)
+                response = await daemonRequest("/play-search-result", method: "POST", body: body, timeout: 15)
             } else {
-                response = await daemonRequest(path, method: "POST")
+                // Roon pages through every playlist first, which can take a few seconds.
+                response = await daemonRequest(path, method: "POST", timeout: 15)
             }
             self.isStartingPlayback = false
             sender.isBusy = false
@@ -3242,7 +3358,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             path += "?zone=\(encodedZone)"
         }
         Task { @MainActor in
-            let response = await daemonRequest(path, method: "POST")
+            let response = await daemonRequest(path, method: "POST", timeout: 15)
             self.isStartingPlayback = false
             sender.isBusy = false
             if self.isCompactRandomAlbumZoneChoiceVisible {
@@ -3262,14 +3378,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         }
     }
 
-    @objc private func openRoon() {
-        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.roon.Roon") else {
-            NSSound.beep()
-            return
-        }
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = true
-        NSWorkspace.shared.openApplication(at: appURL, configuration: configuration)
+    @MainActor @objc private func openRoon() {
+        RoonLink.openRoon()
     }
 
     @MainActor @objc private func openCompactSettings(_ sender: NSButton) {

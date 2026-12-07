@@ -1,0 +1,35 @@
+name: Bug report
+description: Something in Volume for Roon isn't working.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: app-version
+    attributes:
+      label: Volume for Roon version
+      placeholder: "1.5.1"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and Mac
+      placeholder: "macOS 15.2, Apple silicon"
+    validations:
+      required: true
+  - type: input
+    id: roon
+    attributes:
+      label: Roon Server version
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: In Settings, click Copy Diagnostics and paste it here. Remove any device or zone names you'd rather not share.
+      render: json

@@ -36,7 +36,11 @@ else
   fail "Daemon health endpoint did not respond"
 fi
 
-if RESPONSE="$(curl -fsS --max-time 2 http://127.0.0.1:7878/status 2>/dev/null)"; then
+# Every request but /health needs the private token. Send it on stdin so it
+# does not show in the process list.
+TOKEN_FILE="$HOME/Library/Application Support/RoonVolume/api-token"
+if RESPONSE="$(printf 'X-Roon-Volume-Token: %s' "$(cat "$TOKEN_FILE" 2>/dev/null)" \
+    | curl -fsS --max-time 2 -H @- http://127.0.0.1:7878/status 2>/dev/null)"; then
   ok "Daemon status endpoint responded"
   echo "$RESPONSE"
 else

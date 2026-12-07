@@ -123,9 +123,15 @@ else
   exit 1
 fi
 
+# Every request but /health needs the private token. Send it on stdin so it
+# does not show in the process list.
+token_header() {
+  printf 'X-Roon-Volume-Token: %s' "$(cat "$APP_SUPPORT/api-token" 2>/dev/null)"
+}
+
 STATUS=""
 for _ in 1 2 3 4 5; do
-  STATUS="$(curl -fsS --max-time 2 http://127.0.0.1:7878/status || true)"
+  STATUS="$(token_header | curl -fsS --max-time 2 -H @- http://127.0.0.1:7878/status || true)"
   if echo "$STATUS" | grep -q '"paired":true'; then
     break
   fi

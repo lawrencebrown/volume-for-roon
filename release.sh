@@ -7,6 +7,8 @@ version=$(plutil -extract CFBundleShortVersionString raw app/Info.plist)
 node_version=24.23.0
 mkdir -p dist/runtime
 work=$(mktemp -d "$PWD/dist/build.XXXXXX")
+# Remove the build folder however the script ends.
+trap 'rm -rf "$work"' EXIT
 stage="$work/image"
 app="$stage/Volume for Roon.app"
 contents="$app/Contents"
@@ -24,6 +26,7 @@ swift packaging/icon.swift "$work/RoonVolume.iconset"
 iconutil -c icns "$work/RoonVolume.iconset" -o "$resources/RoonVolume.icns"
 plutil -insert CFBundleIconFile -string RoonVolume.icns "$contents/Info.plist"
 cp app/Resources/{PrivacyInfo.xcprivacy,compact-pause.svg,compact-play.svg,compact-speaker.svg} "$resources/"
+cp LICENSE THIRD_PARTY_NOTICES.md "$resources/"
 cp daemon/{daemon.js,package.json} "$service/"
 cp -R daemon/lib "$service/"
 # Include runtime files and licences only. The upstream repositories include development fixtures.

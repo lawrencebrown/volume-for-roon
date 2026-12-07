@@ -36,7 +36,7 @@ xcrun notarytool store-credentials roon-volume
 NOTARY_PROFILE=roon-volume bash release.sh
 ```
 
-Create the profile once. Omit NOTARY_PROFILE for a review image without notarization. With a profile, the script submits the app and disk image separately, attaches both tickets and checks Gatekeeper. It writes the final image to `dist/` and removes its staging directory after a successful build. A failed build leaves the staging directory in `dist/` for inspection.
+Create the profile once. Omit NOTARY_PROFILE for a review image without notarization. With a profile, the script submits the app and disk image separately, attaches both tickets and checks Gatekeeper. It writes the final image to `dist/` and removes its staging directory however the build ends.
 
 For a version change, update the app plist, Xcode project settings, project.yml and both npm manifests. The service reads its version from package.json.
 
@@ -44,6 +44,8 @@ For a version change, update the app plist, Xcode project settings, project.yml 
 
 - `app/RoonVolume.swift` contains the menu, Settings, local service client and process management.
 - `app/RoonModels.swift` contains the status and transfer models.
-- `daemon/daemon.js` connects to Roon and serves the local API. Keep its original extension ID for existing pairings.
+- `app/SetupGuide.swift` contains the first-run setup window and the menu's setup and problem notices.
+- `app/JourneySimulator.swift` simulates Roon for the setup journey. Open the app with `--simulate` to try it, or `--simulate-export <folder>` to save a picture of each step. It never contacts the real service.
+- `daemon/daemon.js` connects to Roon and serves the local API. Keep its original extension ID (`com.lawrencebrown.kef-volume`, from the project's earlier name) for existing pairings.
 - `packaging/check-helper.cjs` tests the packaged runtime with temporary data, a temporary port and simulated discovery.
 - `packaging/icon.swift` renders the Finder icon from the menu mark.
