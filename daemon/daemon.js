@@ -733,14 +733,21 @@ function searchLibrary(query) {
 // list such as "Play Album", then the action, such as "Play Now".
 async function playBrowseItem(hierarchy, item, zoneOrOutputId) {
   let selected = await browseLevel({ hierarchy, item_key: item.item_key, zone_or_output_id: zoneOrOutputId });
+  let ranAction = false;
   for (let depth = 0; selected.action === 'list' && depth < 5; depth += 1) {
     const items = await loadBrowseItems(hierarchy, selected.list?.level);
     const onlyList = items.length === 1 && /^(list|action_list)$/.test(items[0].hint || '') ? items[0] : null;
     const next = pickPlayAction(items) || onlyList;
     if (!next) throw new Error(`No play action found for "${item.title}"`);
     selected = await browseLevel({ hierarchy, item_key: next.item_key, zone_or_output_id: zoneOrOutputId });
+    // Browsing an action runs it. Roon may answer with a list again (the
+    // actions it came from); following that would play the item again.
+    if (next.hint === 'action') {
+      ranAction = true;
+      break;
+    }
   }
-  if (selected.action === 'list') throw new Error(`No play action found for "${item.title}"`);
+  if (selected.action === 'list' && !ranAction) throw new Error(`No play action found for "${item.title}"`);
   if (selected.action === 'message' && selected.is_error) throw new Error(selected.message || 'Roon could not play this');
   return selected;
 }
@@ -760,6 +767,7 @@ function playSearchResult({ query, section, index, title, zoneIdentifier = null 
     const item = page.items?.[0];
     if (!item?.item_key || item.title !== title) throw new Error(`"${title}" is no longer in the search results`);
     const played = await playBrowseItem('search', item, zoneOrOutputId);
+    console.log(`[search] played ${section.toLowerCase()} item; Roon answered "${played.action}"`);
     return { title, section, zone: zoneName, message: played.message || '' };
   });
 }

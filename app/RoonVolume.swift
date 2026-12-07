@@ -82,8 +82,10 @@ private final class PlaybackService {
         // Do not pass NODE_OPTIONS or other inherited variables to the helper.
         process.environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin"]
         process.standardInput = pipe
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+        // The helper's messages go to the log the diagnostics report points to.
+        let log = Self.logHandle() ?? FileHandle.nullDevice
+        process.standardOutput = log
+        process.standardError = log
         do {
             try process.run()
             lifetime = pipe
@@ -91,6 +93,21 @@ private final class PlaybackService {
         } catch {
             NSLog("Could not start the playback service: %@", error.localizedDescription)
         }
+    }
+
+    private static func logHandle() -> FileHandle? {
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/roon-volume.log")
+        if !FileManager.default.fileExists(atPath: url.path) {
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+        }
+        // Start afresh once the log passes 1 MB, so it never grows without limit.
+        if let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int, size > 1_000_000 {
+            try? Data().write(to: url)
+        }
+        guard let handle = try? FileHandle(forWritingTo: url) else { return nil }
+        handle.seekToEndOfFile()
+        return handle
     }
 
     func stop() {
