@@ -14,9 +14,9 @@
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleVersion</key>
-  <string>152</string>
+  <string>160</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.5.2</string>
+  <string>1.6.0</string>
   <key>LSUIElement</key>
   <true/>
   <key>NSHighResolutionCapable</key>

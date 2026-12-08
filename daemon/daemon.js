@@ -207,8 +207,11 @@ function zoneSummary(zone) {
     volume_max: numberOrNull(volume?.max),
     volume_step: numberOrNull(volume?.step),
     is_muted: !!volume?.is_muted,
+    is_previous_allowed: !!zone.is_previous_allowed,
+    is_next_allowed: !!zone.is_next_allowed,
     track: nowPlaying?.track || '',
     artist: nowPlaying?.artist || '',
+    album: nowPlaying?.album || '',
     image_key: nowPlaying?.image_key || null,
     is_default: zoneMatchesSettings(zone),
     inactive_seconds: inactiveSince ? Math.max(0, Math.floor((Date.now() - inactiveSince) / 1000)) : 0,
@@ -220,6 +223,7 @@ function normalizedNowPlaying(nowPlaying) {
   const value = {
     track: nowPlaying.three_line?.line1 || nowPlaying.two_line?.line1 || '',
     artist: nowPlaying.three_line?.line2 || nowPlaying.two_line?.line2 || '',
+    album: nowPlaying.three_line?.line3 || '',
     image_key: nowPlaying.image_key || null,
   };
   return value.track || value.artist || value.image_key ? value : null;
@@ -526,6 +530,13 @@ function controlZone(identifier, action, callback) {
     return callback({ error: 'Zone not found or Roon not connected' }, null);
   }
 
+  if (action === 'previous' || action === 'next') {
+    return transport.control(zone, action, err => {
+      if (err) return callback({ error: String(err) }, null);
+      callback(null, { zone: zone.display_name || '', state: zone.state || 'stopped' });
+    });
+  }
+
   if (action === 'playpause') {
     return transport.control(zone, 'playpause', err => {
       if (err) return callback({ error: String(err) }, null);
@@ -544,6 +555,49 @@ function controlZone(identifier, action, callback) {
   return stepZoneVolume(zone, output, action === 'up' ? 1 : -1, (err, change) => {
     if (err) return callback({ error: String(err) }, null);
     callback(null, { zone: zone.display_name || '', volume: change.predicted, is_muted: !!output.volume?.is_muted });
+  });
+}
+
+// A zone's queue, read once: subscribe, keep the first answer, unsubscribe.
+const QUEUE_ITEM_LIMIT = 100;
+
+function readZoneQueue(identifier) {
+  return new Promise((resolve, reject) => {
+    const zone = findZone(identifier);
+    if (!transport || !zone) return reject(new Error('Zone not found or Roon not connected'));
+    let settled = false;
+    let subscription = null;
+    const finish = (error, items) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (subscription) subscription.unsubscribe(() => {});
+      if (error) reject(error); else resolve(items);
+    };
+    const timer = setTimeout(() => finish(new Error('Roon did not answer the queue request')), ROON_REQUEST_TIMEOUT_MS);
+    subscription = transport.subscribe_queue(zone, QUEUE_ITEM_LIMIT, (response, body) => {
+      if (response === 'Subscribed') {
+        finish(null, (body?.items || []).map(item => ({
+          id: item.queue_item_id,
+          track: item.three_line?.line1 || item.two_line?.line1 || item.one_line?.line1 || '',
+          artist: item.three_line?.line2 || item.two_line?.line2 || '',
+          image_key: item.image_key || null,
+          length: numberOrNull(item.length),
+        })));
+      } else if (response !== 'Changed') {
+        finish(new Error('Roon could not read the queue'));
+      }
+    });
+  });
+}
+
+function playFromQueueItem(identifier, queueItemId, callback) {
+  const zone = findZone(identifier);
+  if (!transport || !zone) return callback({ error: 'Zone not found or Roon not connected' });
+  transport.play_from_here(zone, queueItemId, msg => {
+    // No answer at all means the connection dropped.
+    if (!msg || msg.name !== 'Success') return callback({ error: 'Roon could not play from that track' });
+    callback(null, { ok: true });
   });
 }
 
@@ -1185,7 +1239,29 @@ function handleRequest(req, res) {
     });
   }
 
-  const zoneControlMatch = url.match(/^\/zone\/([^/]+)\/(playpause|down|mute|up)$/);
+  const zoneQueueMatch = url.match(/^\/zone\/([^/]+)\/(queue|play-from-here)$/);
+  if (zoneQueueMatch) {
+    const identifier = decodePathSegment(zoneQueueMatch[1]);
+    if (identifier === null) return respond(res, 400, { error: 'Invalid zone' });
+    if (req.method === 'GET' && zoneQueueMatch[2] === 'queue') {
+      return readZoneQueue(identifier)
+        // Roon sends at most the limit asked for and no total, so a full
+        // list may be longer.
+        .then(items => respond(res, 200, { items, truncated: items.length >= QUEUE_ITEM_LIMIT }))
+        .catch(err => respond(res, 503, { error: err.message }));
+    }
+    if (req.method === 'POST' && zoneQueueMatch[2] === 'play-from-here') {
+      return readBody(req, (bodyError, body) => {
+        if (bodyError) return respond(res, 400, { error: 'Invalid body' });
+        const queueItemId = Number(body?.queue_item_id);
+        if (!Number.isInteger(queueItemId)) return respond(res, 400, { error: 'Missing queue_item_id' });
+        playFromQueueItem(identifier, queueItemId, (err, data) => respond(res, err ? 503 : 200, err || data));
+      });
+    }
+    return respond(res, 405, { error: 'Method not allowed' });
+  }
+
+  const zoneControlMatch = url.match(/^\/zone\/([^/]+)\/(playpause|previous|next|down|mute|up)$/);
   if (req.method === 'POST' && zoneControlMatch) {
     const identifier = decodePathSegment(zoneControlMatch[1]);
     if (identifier === null) return respond(res, 400, { error: 'Invalid zone' });

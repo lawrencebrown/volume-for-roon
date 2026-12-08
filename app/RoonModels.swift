@@ -12,8 +12,11 @@ struct RoonZoneSnapshot {
     let volumeMaximum: Double?
     let volumeStep: Double?
     let isMuted: Bool
+    let canPrevious: Bool
+    let canNext: Bool
     let track: String
     let artist: String
+    let album: String
     let imageKey: String?
     let isDefault: Bool
     let inactiveSeconds: Int
@@ -35,8 +38,11 @@ struct RoonZoneSnapshot {
         volumeMaximum = Self.double(value["volume_max"])
         volumeStep = Self.double(value["volume_step"])
         isMuted = value["is_muted"] as? Bool ?? false
+        canPrevious = value["is_previous_allowed"] as? Bool ?? false
+        canNext = value["is_next_allowed"] as? Bool ?? false
         track = value["track"] as? String ?? ""
         artist = value["artist"] as? String ?? ""
+        album = value["album"] as? String ?? ""
         imageKey = value["image_key"] as? String
         isDefault = value["is_default"] as? Bool ?? false
         inactiveSeconds = (value["inactive_seconds"] as? NSNumber)?.intValue ?? 0

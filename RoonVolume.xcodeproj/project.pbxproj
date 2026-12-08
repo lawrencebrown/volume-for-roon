@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		0832438D2BD1A0088CF8A9B8 /* MiniPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5477D4EC4AD31B222E9756C2 /* MiniPlayer.swift */; };
 		1FA300E385908FAE55D8A06A /* ServiceManagement.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9CA2EB49C91067035F5A3239 /* ServiceManagement.framework */; };
 		6DF4E96249337B22D64CB215 /* SetupGuide.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4FC0EC0CEF42AA97EE5D32FE /* SetupGuide.swift */; };
 		7FBED27E8E1706BD1B547C0D /* RoonVolumeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E38AE00CAB8AF73DDE2DC56D /* RoonVolumeTests.swift */; };
@@ -35,6 +36,7 @@
 		393A82E2B123A21679C02CBF /* compact-pause.svg */ = {isa = PBXFileReference; path = "compact-pause.svg"; sourceTree = "<group>"; };
 		4FC0EC0CEF42AA97EE5D32FE /* SetupGuide.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupGuide.swift; sourceTree = "<group>"; };
 		51835F4502A6D95886E7AF0B /* compact-speaker.svg */ = {isa = PBXFileReference; path = "compact-speaker.svg"; sourceTree = "<group>"; };
+		5477D4EC4AD31B222E9756C2 /* MiniPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiniPlayer.swift; sourceTree = "<group>"; };
 		8DB20D18D5EF3C9FEEDB9A5B /* compact-play.svg */ = {isa = PBXFileReference; path = "compact-play.svg"; sourceTree = "<group>"; };
 		9A3AF2E889578BF9004E97DC /* RoonVolumeTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = RoonVolumeTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		9CA2EB49C91067035F5A3239 /* ServiceManagement.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ServiceManagement.framework; path = System/Library/Frameworks/ServiceManagement.framework; sourceTree = SDKROOT; };
@@ -107,6 +109,7 @@
 			isa = PBXGroup;
 			children = (
 				B8BCA953208BB0B909111FB2 /* JourneySimulator.swift */,
+				5477D4EC4AD31B222E9756C2 /* MiniPlayer.swift */,
 				FA2264D5F153B9BE9B75229D /* RoonModels.swift */,
 				12E27F54E6506895B80D27A8 /* RoonVolume.swift */,
 				4FC0EC0CEF42AA97EE5D32FE /* SetupGuide.swift */,
@@ -247,6 +250,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				933D9C6F95A03C4A9C86316A /* JourneySimulator.swift in Sources */,
+				0832438D2BD1A0088CF8A9B8 /* MiniPlayer.swift in Sources */,
 				8674383D50A238A6F880B208 /* RoonModels.swift in Sources */,
 				F2717550866FBCEA1FFD3F7E /* RoonVolume.swift in Sources */,
 				6DF4E96249337B22D64CB215 /* SetupGuide.swift in Sources */,
@@ -352,7 +356,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 152;
+				CURRENT_PROJECT_VERSION = 160;
 				DEVELOPMENT_TEAM = LXNXJJY532;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
@@ -362,7 +366,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.5.2;
+				MARKETING_VERSION = 1.6.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.lawrencebrown.RoonVolume;
 				PRODUCT_NAME = RoonVolume;
 				SDKROOT = macosx;
@@ -393,7 +397,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 152;
+				CURRENT_PROJECT_VERSION = 160;
 				DEVELOPMENT_TEAM = LXNXJJY532;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
@@ -403,7 +407,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.5.2;
+				MARKETING_VERSION = 1.6.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.lawrencebrown.RoonVolume;
 				PRODUCT_NAME = RoonVolume;
 				SDKROOT = macosx;

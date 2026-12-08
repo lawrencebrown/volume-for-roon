@@ -8,6 +8,8 @@ private let daemonTokenPath = "\(NSHomeDirectory())/Library/Application Support/
 private let showVolumeNumberKey = "ShowVolumeNumberInMenuBar"
 private let showMuteControlKey = "ShowMuteControlInMenuBar"
 private let hiddenCompactZoneIDsKey = "HiddenCompactZoneIDs"
+private let miniPlayerVisibleKey = "MiniPlayerVisible"
+private let miniPlayerZoneIDKey = "MiniPlayerZoneID"
 private let compactZoneHideThreshold = 10 * 60
 private let appearanceChangedNotification = Notification.Name("RoonVolumeAppearanceChanged")
 private let compactPlaylistRowHeight: CGFloat = 28
@@ -16,7 +18,7 @@ private let compactPlaylistHeaderHeight: CGFloat = 22
 private let compactPlaylistSearchHeight: CGFloat = 38
 private let compactPlaylistAreaHeight: CGFloat = compactPlaylistSearchHeight + compactPlaylistViewportHeight
 private let compactFooterRowHeight: CGFloat = 32
-private let compactFooterHeight: CGFloat = compactFooterRowHeight * 4
+private let compactFooterHeight: CGFloat = compactFooterRowHeight * 5
 private let compactFooterBottomInset: CGFloat = 1
 
 private let daemonSession: URLSession = {
@@ -388,12 +390,9 @@ class FooterMenuButton: NSButton {
         )
         addTrackingArea(trackingArea)
         pointerTrackingArea = trackingArea
-        // AppKit sends no mouseEntered to a row created under the cursor, as
-        // after the menu rebuilds. Check the pointer so the hover stays.
-        if let window, window.isVisible {
-            let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-            if visibleRect.contains(point) { setPointerInside(true) }
-        }
+        // No pointer check here: AppKit calls this while the menu is being
+        // rebuilt or resized, when the pointer can map onto the wrong row.
+        // A rebuilt menu carries its hover over instead; see adoptPointer.
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -735,9 +734,10 @@ final class PlaylistAreaView: NSView {
         let listHeight = max(0, bounds.height - compactPlaylistSearchHeight)
         scrollView?.frame = NSRect(x: 0, y: 0, width: bounds.width, height: listHeight)
         if let searchField {
+            // Held at the top, so the area reveals it top first as it opens.
             let fieldHeight = searchField.frame.height
             searchField.frame.origin = NSPoint(x: 10,
-                y: listHeight + (compactPlaylistSearchHeight - fieldHeight) / 2)
+                y: bounds.height - (compactPlaylistSearchHeight + fieldHeight) / 2)
             searchField.frame.size.width = bounds.width - 20
         }
     }
@@ -862,7 +862,45 @@ final class MenuPopoverContainerView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
+        updatePointer(at: convert(event.locationInWindow, from: nil))
+    }
+
+    // A rebuilt menu keeps the hover of the menu it replaces, before it is
+    // first drawn: AppKit only tells new rows about the pointer when it next
+    // moves, so without this the row under it loses its highlight for a
+    // frame after every click that changes the menu. The hover passes to the
+    // same row in the same place, by what the row does rather than by where
+    // the pointer is, because mid-rebuild the pointer can map onto the wrong
+    // row, such as Settings, and light it for a frame.
+    func adoptPointer(from previous: MenuPopoverContainerView?) {
+        guard let previous else { return }
+        if previous.hoveredHideZoneIdentifier != nil {
+            hoveredHideZoneIdentifier = previous.hoveredHideZoneIdentifier
+            needsDisplay = true
+        }
+        guard let hovered = previous.footerButtons().first(where: \.isPointerHighlighted) else { return }
+        let place = previous.convert(hovered.frame, from: hovered.superview)
+        let candidates = footerButtons().filter {
+            $0.action == hovered.action && convert($0.frame, from: $0.superview) == place
+        }
+        // A toggle changes its title, so match on the title only among equals.
+        let match = candidates.first(where: { $0.title == hovered.title }) ?? (candidates.count == 1 ? candidates[0] : nil)
+        match?.setPointerInside(true)
+    }
+
+    private func footerButtons() -> [FooterMenuButton] {
+        var buttons: [FooterMenuButton] = []
+        func visit(_ view: NSView) {
+            for child in view.subviews {
+                if let button = child as? FooterMenuButton, !button.isHidden { buttons.append(button) }
+                visit(child)
+            }
+        }
+        visit(self)
+        return buttons
+    }
+
+    private func updatePointer(at point: NSPoint) {
         updateMarquee(at: point)
         let identifier = hideableZone(at: point)?.identifier
         guard hoveredHideZoneIdentifier != identifier else { return }
@@ -975,8 +1013,10 @@ final class MenuPopoverContainerView: NSView {
         }
         playlistExtra = height
         frame.size.height += delta
+        // Revealed by its height alone. Fading it would draw it as one flat
+        // image, without the menu's see-through background, so the search
+        // field would turn plain grey until the fade finished.
         playlistArea.frame.size.height = height
-        playlistArea.alphaValue = min(1, height / 40)
         needsDisplay = true
     }
 
@@ -1175,6 +1215,7 @@ final class MenuPopoverContainerView: NSView {
             compactFooterBottomInset + compactFooterRowHeight * 2,
             compactFooterBottomInset + compactFooterRowHeight * 2 + playlistHeight,
             compactFooterBottomInset + compactFooterRowHeight * 3 + playlistHeight,
+            compactFooterBottomInset + compactFooterRowHeight * 4 + playlistHeight,
         ]
         for y in Set(rowBoundaries).sorted() {
             NSRect(x: 14, y: y, width: max(0, bounds.width - 28), height: 1).fill()
@@ -1744,6 +1785,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     var isPolling = false
     var isPollRequestedAgain = false
     var consecutiveStatusFailures = 0
+    // Whether the helper is connected to a Roon Server, as last reported.
+    var isRoonPaired = false
     var hasRequestedDaemonStart = false
     var hasSyncedOpenAtLogin = false
     var setupGuideController: SetupGuideWindowController?
@@ -1753,6 +1796,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     var isRoonReady = false
     var isMenuBarBadged = false
     var simulatorWindows: JourneySimulatorWindows?
+    var miniPlayer: MiniPlayerWindowController?
+    // The mini player loads its own, larger copy of the artwork for big windows.
+    var miniPlayerArtworkKey: String?
+    var miniPlayerArtwork: NSImage?
+    var isLoadingMiniPlayerArtwork = false
+    var miniPlayerArtworkFailedAt: Date?
+    var isMiniPlayerQueueVisible = false
+    // Up Next for each zone by zone identifier, kept so a swipe shows the
+    // next zone's list at once; with the track each was read for and when.
+    var miniPlayerQueues: [String: [MiniPlayerQueueItem]] = [:]
+    var miniPlayerQueueTracks: [String: String] = [:]
+    var miniPlayerQueueFetchedAt: [String: Date] = [:]
+    var fetchingMiniPlayerQueues: Set<String> = []
+    var miniPlayerQueueIsCut: [String: Bool] = [:]
+    var miniPlayerZoneID = UserDefaults.standard.string(forKey: miniPlayerZoneIDKey)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if CommandLine.arguments.contains("--print-login-item-status") {
@@ -1779,6 +1837,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         }
 
         makeMenuBarImage()
+        if UserDefaults.standard.bool(forKey: miniPlayerVisibleKey), !RoonLink.isSimulating {
+            showMiniPlayer()
+        }
         pollStatus()
         updatePollInterval()
         // Keep the log in check on Macs that stay on for weeks.
@@ -1869,6 +1930,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     // seconds, which is enough for the menu bar badge and saves power.
     @MainActor private var desiredPollInterval: TimeInterval {
         let isBusy = isSystemPanelVisible
+            // The mini player when it can be seen and its zone is playing;
+            // paused or covered, nothing on it changes on its own.
+            || (miniPlayer?.isOnScreen == true && miniPlayerZone()?.isPlayingOrLoading == true)
             || setupGuideController?.isVisible == true
             || setupWindow?.window?.isVisible == true
             || !SetupGuide.isCompleted
@@ -1904,6 +1968,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
 
     @MainActor func ingestStatus(_ status: [String: Any]) {
             let snapshot = RoonStatusSnapshot(status)
+            isRoonPaired = snapshot.paired
             if !self.hasSyncedOpenAtLogin {
                 if !RoonLink.isSimulating { _ = setOpenAtLogin(snapshot.openAtLogin) }
                 self.hasSyncedOpenAtLogin = true
@@ -2192,6 +2257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     }
 
     private func updateCompactPopoverVolume() {
+        updateMiniPlayer()
         guard isSystemPanelVisible else { return }
         let zones = displayedCompactZones()
         let nextIDs = Set(zones.compactMap(\.identifier))
@@ -2215,8 +2281,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         }
     }
 
+    // The menu's zones, and while the mini player is open every zone it can
+    // swipe to, so the next zone's artwork is ready as it slides in.
+    private func artworkZones() -> [RoonZoneSnapshot] {
+        var zones = displayedCompactZones()
+        guard miniPlayer?.isVisible == true else { return zones }
+        for zone in miniPlayerZones() where !zones.contains(where: { $0.identifier == zone.identifier }) {
+            zones.append(zone)
+        }
+        return zones
+    }
+
     private func refreshNowPlayingIfNeeded() {
-        for zone in displayedCompactZones() {
+        for zone in artworkZones() {
             guard let identifier = zone.identifier else { continue }
             guard let imageKey = zone.imageKey, !imageKey.isEmpty else {
                 zoneArtworkImages.removeValue(forKey: identifier)
@@ -2259,7 +2336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                     self.artworkImagesByKey.removeValue(forKey: self.artworkKeyOrder.removeFirst())
                 }
                 guard self.pendingArtworkKeys[identifier] == imageKey,
-                      self.displayedCompactZones().contains(where: {
+                      self.artworkZones().contains(where: {
                           $0.identifier == identifier && $0.imageKey == imageKey
                       }) else { return }
                 self.pendingArtworkKeys.removeValue(forKey: identifier)
@@ -2823,7 +2900,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         let openRoonButton = FooterMenuButton(
             frame: NSRect(
                 x: 0,
-                y: compactFooterBottomInset + compactFooterRowHeight * 3 + playlistHeight,
+                y: compactFooterBottomInset + compactFooterRowHeight * 4 + playlistHeight,
                 width: container.bounds.width,
                 height: compactFooterRowHeight
             )
@@ -2833,6 +2910,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         openRoonButton.action = #selector(openRoon)
         openRoonButton.setAccessibilityLabel("Open Roon")
         container.addSubview(openRoonButton)
+
+        let miniPlayerButton = FooterMenuButton(
+            frame: NSRect(
+                x: 0,
+                y: compactFooterBottomInset + compactFooterRowHeight * 3 + playlistHeight,
+                width: container.bounds.width,
+                height: compactFooterRowHeight
+            )
+        )
+        let showsMiniPlayer = miniPlayer?.isVisible == true
+        miniPlayerButton.title = showsMiniPlayer ? "Hide Mini Player" : "Show Mini Player"
+        miniPlayerButton.target = self
+        miniPlayerButton.action = #selector(toggleMiniPlayer)
+        miniPlayerButton.setAccessibilityLabel(miniPlayerButton.title)
+        container.addSubview(miniPlayerButton)
 
         let playlistsButton = FooterMenuButton(
             frame: NSRect(
@@ -3442,6 +3534,267 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         RoonLink.openRoon()
     }
 
+    // ── Mini player ─────────────────────────────────────────────────────────
+
+    @MainActor @objc private func toggleMiniPlayer() {
+        if miniPlayer?.isVisible == true {
+            hideMiniPlayer()
+        } else {
+            showMiniPlayer()
+        }
+        rebuildCompactPopoverContent()
+    }
+
+    @MainActor private func showMiniPlayer() {
+        if miniPlayer == nil {
+            let controller = MiniPlayerWindowController()
+            controller.model.onAction = { [weak self] action in self?.miniPlayerAction(action) }
+            controller.model.onChooseZone = { [weak self] identifier in self?.chooseMiniPlayerZone(identifier) }
+            controller.model.onTransfer = { [weak self] target in self?.miniPlayerTransfer(to: target) }
+            controller.model.onClose = { [weak self] in
+                self?.hideMiniPlayer()
+                self?.rebuildCompactPopoverContent()
+            }
+            controller.model.onQueueVisibilityChange = { [weak self] visible in
+                self?.isMiniPlayerQueueVisible = visible
+                if visible { self?.refreshMiniPlayerQueue(force: true) }
+            }
+            controller.model.onReveal = { [weak self] in self?.pollStatus() }
+            controller.model.onPlayQueueItem = { [weak self] zone, item in
+                self?.playMiniPlayerQueueItem(zone: zone, item: item)
+            }
+            miniPlayer = controller
+        }
+        miniPlayer?.show()
+        if !RoonLink.isSimulating { UserDefaults.standard.set(true, forKey: miniPlayerVisibleKey) }
+        refreshNowPlayingIfNeeded()
+        updateMiniPlayer()
+        updatePollInterval()
+    }
+
+    @MainActor private func hideMiniPlayer() {
+        miniPlayer?.hide()
+        if !RoonLink.isSimulating { UserDefaults.standard.set(false, forKey: miniPlayerVisibleKey) }
+        updatePollInterval()
+    }
+
+    // The chosen zone, or else the first playing zone in the menu, or its first zone.
+    // The zones the mini player swipes through: the menu's, in its order,
+    // then the rest by name. Zones hidden from the menu are left out.
+    private func miniPlayerZones() -> [RoonZoneSnapshot] {
+        var zones = displayedCompactZones()
+        let others = availableZones
+            .filter { zone in
+                guard let identifier = zone.identifier else { return false }
+                return !hiddenCompactZoneIDs.contains(identifier)
+                    && !zones.contains(where: { $0.identifier == identifier })
+            }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        zones.append(contentsOf: others)
+        return zones
+    }
+
+    // The zone last swiped to, or until then the first one playing.
+    private func miniPlayerZone() -> RoonZoneSnapshot? {
+        let zones = miniPlayerZones()
+        // The zone last swiped to, unless it has since been hidden.
+        if let identifier = miniPlayerZoneID, let zone = zones.first(where: { $0.identifier == identifier }) {
+            return zone
+        }
+        return zones.first(where: \.isPlayingOrLoading) ?? zones.first
+    }
+
+    private func chooseMiniPlayerZone(_ identifier: String?) {
+        miniPlayerZoneID = identifier
+        if !isSimulatorLaunch {
+            UserDefaults.standard.set(identifier, forKey: miniPlayerZoneIDKey)
+        }
+        refreshNowPlayingIfNeeded()
+        updateMiniPlayer()
+    }
+
+    private func miniPlayerAction(_ action: MiniPlayerAction) {
+        guard let identifier = miniPlayerZone()?.identifier else { return }
+        let encoded = encodedURLComponent(identifier)
+        Task { @MainActor in
+            _ = await daemonRequest("/zone/\(encoded)/\(action.rawValue)", method: "POST")
+            refreshSoon()
+        }
+    }
+
+    // Moves the mini player's music to another zone, as the menu's transfer
+    // list does, asking first if that zone is playing something else. A mini
+    // player kept on the old zone moves with the music.
+    private func miniPlayerTransfer(to target: String) {
+        guard !transferring, let source = miniPlayerZone()?.zoneID,
+              let destination = availableZonesByID[target] else { return }
+        if destination.isPlayingOrLoading {
+            let alert = NSAlert()
+            alert.messageText = "Replace what is playing in \(destination.name)?"
+            alert.informativeText = "The music moves there and \(destination.name) stops what it is playing now."
+            alert.addButton(withTitle: "Move")
+            alert.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        Task { @MainActor in
+            // As in the menu: one move at a time.
+            self.transferring = true
+            let response = await daemonRequest("/transfer", method: "POST",
+                body: ["from": source, "to": target, "confirmed": true])
+            self.transferring = false
+            if response?["ok"] as? Bool == true {
+                // The mini player goes with the music.
+                chooseMiniPlayerZone(target)
+            } else {
+                NSSound.beep()
+            }
+            pollStatus()
+            refreshSoon()
+        }
+    }
+
+    private func updateMiniPlayer() {
+        guard let miniPlayer, miniPlayer.isVisible else { return }
+        var state = MiniPlayerState()
+        state.choices = miniPlayerZones().compactMap { zone in
+            zone.identifier.map {
+                MiniPlayerZoneChoice(id: $0, name: zone.name, track: zone.track, artist: zone.artist,
+                                     canReceive: zone.zoneID != nil, isPlaying: zone.isPlayingOrLoading)
+            }
+        }
+        var artwork: NSImage?
+        if consecutiveStatusFailures >= 3 {
+            state.track = "Can’t reach Roon"
+        } else if isRoonPaired {
+            // Connected, but every zone is hidden from the menu.
+            state.track = "No zones to show"
+        }
+        if let zone = miniPlayerZone(), let identifier = zone.identifier {
+            state.zoneID = identifier
+            state.zoneName = zone.name
+            state.track = zone.track.isEmpty ? "Not playing" : zone.track
+            state.artist = zone.artist
+            state.album = zone.album
+            state.hasVolume = zone.hasVolume && zone.volume != nil
+            state.volumeText = zoneVolumeText(zone)
+            state.isPlaying = zone.isPlayingOrLoading
+            state.isMuted = zone.isMuted
+            state.canPrevious = zone.canPrevious
+            state.canNext = zone.canNext
+            if let imageKey = zone.imageKey, !imageKey.isEmpty {
+                artwork = imageKey == miniPlayerArtworkKey
+                    ? miniPlayerArtwork ?? zoneArtworkImages[identifier]
+                    : zoneArtworkImages[identifier]
+                loadMiniPlayerArtwork(imageKey)
+            }
+        }
+        // Every zone's picture, for the row the mini player swipes through.
+        var pictures: [String: NSImage] = [:]
+        for choice in state.choices { pictures[choice.id] = zoneArtworkImages[choice.id] }
+        let changed = pictures.count != miniPlayer.model.zoneArtwork.count
+            || pictures.contains { miniPlayer.model.zoneArtwork[$0.key] !== $0.value }
+        if miniPlayer.model.state != state { miniPlayer.model.state = state }
+        if miniPlayer.model.artwork !== artwork { miniPlayer.model.artwork = artwork }
+        if changed { miniPlayer.model.zoneArtwork = pictures }
+        refreshMiniPlayerQueue(force: false)
+    }
+
+    // 512 pixels, enough for a large window on a Retina screen.
+    private func loadMiniPlayerArtwork(_ imageKey: String) {
+        // A picture that failed to load is tried again after 30 seconds.
+        let retries = miniPlayerArtwork == nil
+            && Date().timeIntervalSince(miniPlayerArtworkFailedAt ?? .distantFuture) > 30
+        guard imageKey != miniPlayerArtworkKey || retries, !isLoadingMiniPlayerArtwork,
+              imageKey.allSatisfy({ $0.isLetter || $0.isNumber }),
+              let url = URL(string: "\(daemonBaseURL)/image/\(imageKey)?size=512"),
+              let request = daemonURLRequest(url, timeout: 5) else { return }
+        isLoadingMiniPlayerArtwork = true
+        Task { @MainActor in
+            let image = await (try? daemonSession.data(for: request)).flatMap { NSImage(data: $0.0) }
+            self.isLoadingMiniPlayerArtwork = false
+            // Remember the key even when loading fails, so it is not retried
+            // on every check; the menu's smaller copy shows meanwhile.
+            self.miniPlayerArtworkKey = imageKey
+            self.miniPlayerArtwork = image
+            self.miniPlayerArtworkFailedAt = image == nil ? Date() : nil
+            self.updateMiniPlayer()
+        }
+    }
+
+    // Read Up Next when it appears, when the track changes, and every 30
+    // seconds, and the lists of the zones either side, ready for a swipe.
+    private func refreshMiniPlayerQueue(force: Bool) {
+        guard isMiniPlayerQueueVisible, miniPlayer?.isVisible == true,
+              let zone = miniPlayerZone(), let identifier = zone.identifier else { return }
+        fetchMiniPlayerQueue(zone, force: force)
+        let zones = miniPlayerZones()
+        if let index = zones.firstIndex(where: { $0.identifier == identifier }) {
+            for neighbour in [index - 1, index + 1] where zones.indices.contains(neighbour) {
+                fetchMiniPlayerQueue(zones[neighbour], force: false)
+            }
+        }
+        publishMiniPlayerQueue()
+    }
+
+    private func fetchMiniPlayerQueue(_ zone: RoonZoneSnapshot, force: Bool) {
+        guard let identifier = zone.identifier, !fetchingMiniPlayerQueues.contains(identifier) else { return }
+        if !force, miniPlayerQueueTracks[identifier] == zone.track,
+           let fetched = miniPlayerQueueFetchedAt[identifier],
+           Date().timeIntervalSince(fetched) < 30 { return }
+        fetchingMiniPlayerQueues.insert(identifier)
+        miniPlayerQueueTracks[identifier] = zone.track
+        miniPlayerQueueFetchedAt[identifier] = Date()
+        let encoded = encodedURLComponent(identifier)
+        Task { @MainActor in
+            // A little longer than the helper waits for Roon, so its answer arrives.
+            let response = await daemonRequest("/zone/\(encoded)/queue", timeout: 20)
+            self.fetchingMiniPlayerQueues.remove(identifier)
+            if let items = response?["items"] as? [[String: Any]] {
+                var queue = items.compactMap { item -> MiniPlayerQueueItem? in
+                    guard let id = (item["id"] as? NSNumber)?.intValue else { return nil }
+                    return MiniPlayerQueueItem(id: id, track: item["track"] as? String ?? "",
+                                               artist: item["artist"] as? String ?? "",
+                                               length: (item["length"] as? NSNumber)?.intValue)
+                }
+                // Roon's queue starts with the track that is playing.
+                if let first = queue.first, first.track == zone.track { queue.removeFirst() }
+                self.miniPlayerQueues[identifier] = queue
+                self.miniPlayerQueueIsCut[identifier] = (response?["truncated"] as? Bool) == true
+            }
+            self.publishMiniPlayerQueue()
+        }
+    }
+
+    // Shows the current zone's list, in the same update as its name and
+    // track when it is already known, so they change together.
+    private func publishMiniPlayerQueue() {
+        guard let model = miniPlayer?.model, let identifier = miniPlayerZone()?.identifier else { return }
+        let queue = miniPlayerQueues[identifier] ?? []
+        let isLoading = miniPlayerQueues[identifier] == nil && fetchingMiniPlayerQueues.contains(identifier)
+        let failed = miniPlayerQueues[identifier] == nil && !isLoading && miniPlayerQueueFetchedAt[identifier] != nil
+        let isCut = miniPlayerQueueIsCut[identifier] == true
+        if model.queueZoneID != identifier { model.queueZoneID = identifier }
+        if model.queue != queue { model.queue = queue }
+        if model.isLoadingQueue != isLoading { model.isLoadingQueue = isLoading }
+        if model.queueFailed != failed { model.queueFailed = failed }
+        if model.queueIsCut != isCut { model.queueIsCut = isCut }
+    }
+
+    // Only for the zone the list belongs to: a click on a list fading out
+    // after a swipe does nothing.
+    private func playMiniPlayerQueueItem(zone: String, item queueItemID: Int) {
+        guard let identifier = miniPlayerZone()?.identifier, identifier == zone else { return }
+        let encoded = encodedURLComponent(identifier)
+        Task { @MainActor in
+            _ = await daemonRequest("/zone/\(encoded)/play-from-here", method: "POST",
+                                    body: ["queue_item_id": queueItemID], timeout: 10)
+            refreshSoon()
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            refreshMiniPlayerQueue(force: true)
+        }
+    }
+
     @MainActor @objc private func openCompactSettings(_ sender: NSButton) {
         showSetup(on: sender.window?.screen)
     }
@@ -3554,6 +3907,7 @@ private struct CompactPanelHost: NSViewRepresentable {
         content.revealPlaylist(height: min(playlistHeight, fullPlaylistHeight))
         previous?.removeFromSuperview()
         host.addSubview(content)
+        content.adoptPointer(from: previous)
         context.coordinator.installedRevision = revision
     }
 }

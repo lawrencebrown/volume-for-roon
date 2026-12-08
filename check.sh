@@ -22,6 +22,7 @@ swiftc \
   "$DIR/app/RoonVolume.swift" \
   "$DIR/app/SetupGuide.swift" \
   "$DIR/app/JourneySimulator.swift" \
+  "$DIR/app/MiniPlayer.swift" \
   "$DIR/app/RoonModels.swift" \
   "$DIR/app/VolumeDisplay.swift" \
   -parse-as-library \
