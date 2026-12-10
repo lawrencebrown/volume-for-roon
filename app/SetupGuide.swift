@@ -458,6 +458,12 @@ struct SetupGuideView: View {
                 .padding(.vertical, 9)
             }
             .frame(width: 320)
+            Label("Right-click a zone in the menu to hide it, or to keep it shown when nothing is playing. Settings → Zones to Show has the same choices.",
+                  systemImage: "cursorarrow.click.2")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .frame(width: 320, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -826,6 +832,8 @@ enum MenuNotice: Equatable {
     case zoneMissing(name: String?, zones: [ZoneChoice])
     // The app's own helper is not answering, so nothing can reach Roon.
     case helperUnavailable
+    // A newer version is ready. Shown only when nothing else needs attention.
+    case updateAvailable(version: String)
 
     // Problems after setup wait a moment, so a brief reconnect does not flash a banner.
     static let unreachableDelay = 15
@@ -865,6 +873,7 @@ struct MenuNoticeActions {
     var openRoon: @MainActor () -> Void = {}
     var chooseZone: @MainActor (String) -> Void = { _ in }
     var showGuide: @MainActor () -> Void = {}
+    var showUpdate: @MainActor () -> Void = {}
     var restartHelper: @MainActor () -> Void = {}
 }
 
@@ -891,6 +900,11 @@ struct MenuNoticeView: View {
                 NoticeBanner(symbol: "exclamationmark.triangle.fill", tint: .orange, title: "Volume for Roon isn’t responding",
                              message: "Its background service stopped. Restart it to reconnect to Roon.") {
                     Button("Restart", action: actions.restartHelper)
+                }
+            case let .updateAvailable(version):
+                NoticeBanner(symbol: "arrow.down.circle.fill", tint: .accentColor, title: "Update available",
+                             message: "Volume for Roon \(version) is ready to install.") {
+                    Button("View Update…", action: actions.showUpdate)
                 }
             case .disabledInRoon:
                 NoticeBanner(symbol: "puzzlepiece.extension", tint: .accentColor, title: "Turned off in Roon",
@@ -1098,6 +1112,24 @@ private struct ZoneChoiceRow: View {
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
         .accessibilityLabel(zone.isPlaying ? "Use \(zone.name), playing" : "Use \(zone.name)")
+    }
+}
+
+// In the menu when every zone is hidden or set to Never.
+struct NoZonesShownView: View {
+    let openSettings: @MainActor () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("No zones shown").font(.system(size: 13, weight: .semibold))
+            HStack(spacing: 4) {
+                Text("Choose which zones show in").foregroundStyle(.secondary)
+                Button("Settings", action: openSettings).buttonStyle(.link)
+            }
+            .font(.system(size: 11))
+        }
+        .padding(.horizontal, 15)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
 }
 

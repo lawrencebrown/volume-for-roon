@@ -139,3 +139,177 @@ struct PlaybackMove {
         return origin.track.isEmpty || target.track == origin.track
     }
 }
+
+// How a zone shows in the menu and the mini player, chosen per zone in
+// Settings or from a zone's right-click menu.
+enum ZoneShowRule: String, CaseIterable {
+    // Shown once music plays there, until it stops with nothing loaded.
+    case whilePlaying
+    // Shown even when nothing plays there.
+    case always
+    // Never shown, even while playing.
+    case never
+
+    var title: String {
+        switch self {
+        case .whilePlaying: return "When playing"
+        case .always: return "Always"
+        case .never: return "Never"
+        }
+    }
+}
+
+// Which zones the menu and the mini player show. Separate from the views so
+// the rules can be tested.
+struct ZoneVisibility {
+    var rules: [String: ZoneShowRule] = [:]
+    // Hidden from the menu with Hide until music next plays there.
+    var hiddenUntilPlayed: Set<String> = []
+    // Settings → Hide automatically: seconds a zone set to When playing may
+    // sit quiet before the menu drops it. Nil keeps it until it stops with
+    // nothing loaded.
+    var autoHideAfter: Int?
+
+    // Whether the menu drops a quiet zone on its own.
+    func isAutoHidden(_ zone: RoonZoneSnapshot) -> Bool {
+        guard let autoHideAfter, !zone.isPlayingOrLoading else { return false }
+        return zone.inactiveSeconds >= autoHideAfter
+    }
+
+    func rule(for identifier: String) -> ZoneShowRule {
+        rules[identifier] ?? .whilePlaying
+    }
+
+    // Whether a zone may appear at all.
+    func allows(_ identifier: String) -> Bool {
+        rule(for: identifier) != .never && !hiddenUntilPlayed.contains(identifier)
+    }
+
+    // The menu's zones: those set to Always, by name, then the zones music
+    // has played in, in the order it started. With none of those, whatever
+    // is playing, or else the zone the menu bar controls.
+    func menuZones(
+        available: [RoonZoneSnapshot],
+        playOrder: [String],
+        playing: [RoonZoneSnapshot],
+        controlled: RoonZoneSnapshot?
+    ) -> [RoonZoneSnapshot] {
+        // The first zone wins if the service ever reports an identifier twice.
+        var byID: [String: RoonZoneSnapshot] = [:]
+        var unique: [RoonZoneSnapshot] = []
+        for zone in available {
+            guard let identifier = zone.identifier, byID[identifier] == nil else { continue }
+            byID[identifier] = zone
+            unique.append(zone)
+        }
+        let pinned = unique
+            .filter { zone in
+                guard let identifier = zone.identifier else { return false }
+                return rule(for: identifier) == .always && allows(identifier)
+            }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        var shown = pinned
+        var seen = Set(pinned.compactMap(\.identifier))
+        for identifier in playOrder where !seen.contains(identifier) {
+            guard rule(for: identifier) == .whilePlaying, allows(identifier),
+                  let zone = byID[identifier], !isAutoHidden(zone) else { continue }
+            shown.append(zone)
+            seen.insert(identifier)
+        }
+        if !shown.isEmpty { return shown }
+        let visiblePlaying = playing.filter { zone in
+            guard let identifier = zone.identifier else { return true }
+            return allows(identifier)
+        }
+        if !visiblePlaying.isEmpty { return visiblePlaying }
+        if let controlled, let identifier = controlled.identifier, allows(identifier) {
+            return [byID[identifier] ?? controlled]
+        }
+        return []
+    }
+
+    // The mini player's zones: the menu's, then with showsAll every other
+    // zone allowed to show, by name.
+    func miniPlayerZones(menuZones: [RoonZoneSnapshot], available: [RoonZoneSnapshot],
+                         showsAll: Bool) -> [RoonZoneSnapshot] {
+        var zones = menuZones
+        guard showsAll else { return zones }
+        var seen = Set(menuZones.compactMap(\.identifier))
+        let others = available
+            .filter { zone in
+                guard let identifier = zone.identifier, allows(identifier) else { return false }
+                return seen.insert(identifier).inserted
+            }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        zones.append(contentsOf: others)
+        return zones
+    }
+
+    // Hide until it plays is for zones that are quiet and are not the zone
+    // the menu bar controls: either would come straight back.
+    static func canHideUntilPlayed(_ zone: RoonZoneSnapshot) -> Bool {
+        !zone.isDefault && !zone.isPlayingOrLoading
+    }
+
+    // The Hide button over a zone's artwork appears once the zone has been
+    // quiet this long. Nil turns it off; the right-click menu still hides.
+    static func offersHoverHide(_ zone: RoonZoneSnapshot, after delay: Int?) -> Bool {
+        guard let delay, canHideUntilPlayed(zone) else { return false }
+        return zone.inactiveSeconds >= delay
+    }
+
+    // Playing zones and the controlled zone come back from Hide.
+    mutating func restore(_ zones: [RoonZoneSnapshot]) -> Bool {
+        let protected = Set(zones.compactMap { zone -> String? in
+            guard zone.isPlaying || zone.isDefault else { return nil }
+            return zone.identifier
+        })
+        let next = hiddenUntilPlayed.subtracting(protected)
+        guard next != hiddenUntilPlayed else { return false }
+        hiddenUntilPlayed = next
+        return true
+    }
+
+    // Stored as ["zone-id": "always"]; zones set to When playing are left out.
+    init(rules: [String: ZoneShowRule] = [:], hiddenUntilPlayed: Set<String> = [], autoHideAfter: Int? = nil) {
+        self.rules = rules.filter { $0.value != .whilePlaying }
+        self.hiddenUntilPlayed = hiddenUntilPlayed
+        self.autoHideAfter = autoHideAfter
+    }
+
+    init(storedRules: [String: String], hiddenUntilPlayed: Set<String>, autoHideAfter: Int? = nil) {
+        self.init(rules: storedRules.compactMapValues(ZoneShowRule.init(rawValue:)),
+                  hiddenUntilPlayed: hiddenUntilPlayed, autoHideAfter: autoHideAfter)
+    }
+
+    var storedRules: [String: String] {
+        rules.filter { $0.value != .whilePlaying }.mapValues(\.rawValue)
+    }
+}
+
+// The choices for Settings → Hiding Quiet Zones, in
+// seconds. Stored as numbers; -1 stands for Never.
+enum ZoneTiming {
+    static let off = -1
+    static let hoverHideDefault = 10 * 60
+    static let hoverHideChoices: [(seconds: Int, title: String)] = [
+        (0, "When playback stops"), (60, "After 1 minute"), (5 * 60, "After 5 minutes"),
+        (10 * 60, "After 10 minutes"), (30 * 60, "After 30 minutes"), (off, "Never"),
+    ]
+    static let autoHideChoices: [(seconds: Int, title: String)] = [
+        (off, "Never"), (5 * 60, "After 5 minutes"), (15 * 60, "After 15 minutes"),
+        (30 * 60, "After 30 minutes"), (60 * 60, "After 1 hour"), (3 * 60 * 60, "After 3 hours"),
+    ]
+
+    // A stored value, or the default when none is stored or it is not a choice.
+    static func hoverHideDelay(stored: Int?) -> Int? {
+        let value = stored.flatMap { stored in hoverHideChoices.contains { $0.seconds == stored } ? stored : nil }
+            ?? hoverHideDefault
+        return value == off ? nil : value
+    }
+
+    static func autoHideAfter(stored: Int?) -> Int? {
+        guard let stored, stored != off, autoHideChoices.contains(where: { $0.seconds == stored }) else { return nil }
+        return stored
+    }
+}

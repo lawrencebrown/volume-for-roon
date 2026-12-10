@@ -4,14 +4,46 @@ import SwiftUI
 
 private let daemonBaseURL = "http://127.0.0.1:7878"
 private let launchAgentLabel = "com.roon-volume.daemon"
+private let feedbackAddress = "email@lawrencebrown.eu" // shown in Settings for bugs and ideas
 private let daemonTokenPath = "\(NSHomeDirectory())/Library/Application Support/RoonVolume/api-token"
 private let showVolumeNumberKey = "ShowVolumeNumberInMenuBar"
 private let showMuteControlKey = "ShowMuteControlInMenuBar"
+// Previous and next, in the menu and the mini player.
+private let showSkipControlsKey = "ShowSkipControls"
+private let miniPlayerShowsAllZonesKey = "MiniPlayerShowsAllZones"
 private let hiddenCompactZoneIDsKey = "HiddenCompactZoneIDs"
+// Each zone's ZoneShowRule, by identifier. Zones left out show while playing.
+private let zoneShowRulesKey = "ZoneShowRules"
+// Seconds, from ZoneTiming's choices; -1 for Never.
+private let hoverHideDelayKey = "HoverHideDelay"
+private let autoHideQuietZonesKey = "AutoHideQuietZones"
 private let miniPlayerVisibleKey = "MiniPlayerVisible"
 private let miniPlayerZoneIDKey = "MiniPlayerZoneID"
-private let compactZoneHideThreshold = 10 * 60
 private let appearanceChangedNotification = Notification.Name("RoonVolumeAppearanceChanged")
+// Posted when a zone's show rule or Hide changes, by the menu or by Settings.
+private let zoneVisibilityChangedNotification = Notification.Name("RoonVolumeZoneVisibilityChanged")
+
+private func storedInt(_ key: String) -> Int? {
+    (UserDefaults.standard.object(forKey: key) as? NSNumber)?.intValue
+}
+
+func storedZoneVisibility() -> ZoneVisibility {
+    ZoneVisibility(
+        storedRules: UserDefaults.standard.dictionary(forKey: zoneShowRulesKey) as? [String: String] ?? [:],
+        hiddenUntilPlayed: Set(UserDefaults.standard.stringArray(forKey: hiddenCompactZoneIDsKey) ?? []),
+        autoHideAfter: ZoneTiming.autoHideAfter(stored: storedInt(autoHideQuietZonesKey))
+    )
+}
+
+func storedHoverHideDelay() -> Int? {
+    ZoneTiming.hoverHideDelay(stored: storedInt(hoverHideDelayKey))
+}
+
+func saveZoneVisibility(_ visibility: ZoneVisibility, sender: AnyObject?) {
+    UserDefaults.standard.set(visibility.storedRules, forKey: zoneShowRulesKey)
+    UserDefaults.standard.set(Array(visibility.hiddenUntilPlayed).sorted(), forKey: hiddenCompactZoneIDsKey)
+    NotificationCenter.default.post(name: zoneVisibilityChangedNotification, object: sender)
+}
 private let compactPlaylistRowHeight: CGFloat = 28
 private let compactPlaylistViewportHeight: CGFloat = compactPlaylistRowHeight * 6
 private let compactPlaylistHeaderHeight: CGFloat = 22
@@ -225,12 +257,15 @@ enum ControlAction: Int {
     case volumeDown = 1
     case mute = 2
     case volumeUp = 3
+    case previous = 4
+    case next = 5
 }
 
 struct MenuControl {
     let title: String
     let symbol: String
     let action: ControlAction
+    var enabled = true
 }
 
 private enum PlaybackGrid {
@@ -253,6 +288,9 @@ struct CompactZoneDisplay {
     let volume: String
     let artwork: NSImage?
     let controlCount: Int
+    // dB readings are wider than "100%"; reserving room for them keeps plus
+    // and the controls after it still while the volume changes.
+    var volumeIsDecibels = false
 
     var volumeWidth: CGFloat {
         ceil((volume as NSString).size(withAttributes: [.font: PlaybackGrid.volumeFont]).width)
@@ -262,9 +300,15 @@ struct CompactZoneDisplay {
     // as "100%", so plus stays put while the volume changes.
     private static let volumePadding: CGFloat = 6
     private static let minimumVolumeSlot = ceil(("100%" as NSString).size(withAttributes: [.font: PlaybackGrid.volumeFont]).width)
+    private static let minimumDecibelSlot = ceil(("-88.5 dB" as NSString).size(withAttributes: [.font: PlaybackGrid.volumeFont]).width)
 
     private var volumeSlot: CGFloat {
-        max(volumeWidth, Self.minimumVolumeSlot)
+        max(volumeWidth, volumeIsDecibels ? Self.minimumDecibelSlot : Self.minimumVolumeSlot)
+    }
+
+    // The right edge of the transfer arrows, the row's last control.
+    var controlsTrailingEdge: CGFloat {
+        transferCenter + PlaybackGrid.diameter / 2
     }
 
     // How far plus and the controls after it move right to make room.
@@ -287,6 +331,8 @@ struct CompactZoneDisplay {
     let pendingText: String?
     let pendingAlpha: CGFloat
     let canHide: Bool
+    var canHideUntilPlayed = false
+    var showRule = ZoneShowRule.whilePlaying
 }
 
 struct CompactPendingStatus {
@@ -557,18 +603,91 @@ struct LibrarySearchResult {
     let subtitle: String
     let imageKey: String?
 
-    var choiceKey: String { "result:\(section)#\(index)" }
+}
+
+// A Library row: a playlist or a search result. A click plays it in the
+// zone the menu controls. While the row is highlighted, a ⋯ button at its end
+// opens a menu of zones to play it in instead; so does a right-click.
+// Keeps what to play, so a choice still works if the menu is rebuilt
+// while the zone menu is open and the row goes away.
+final class LibraryZoneChoice: NSObject {
+    weak var row: PlaylistMenuButton?
+    let playlistTitle: String
+    let searchResult: LibrarySearchResult?
+    let zoneIdentifier: String
+    init(row: PlaylistMenuButton, zoneIdentifier: String) {
+        self.row = row
+        playlistTitle = row.playlistTitle
+        searchResult = row.searchResult
+        self.zoneIdentifier = zoneIdentifier
+    }
 }
 
 class PlaylistMenuButton: FooterMenuButton {
     var playlistTitle = ""
     var searchResult: LibrarySearchResult?
-}
+    var onChooseZone: ((PlaylistMenuButton) -> Void)?
 
-final class PlaylistZoneButton: FooterMenuButton {
-    var playlistTitle = ""
-    var searchResult: LibrarySearchResult?
-    var zoneIdentifier = ""
+    static let moreWidth: CGFloat = 22
+
+    var moreRect: NSRect {
+        NSRect(x: bounds.width - 12 - Self.moreWidth, y: round((bounds.height - 18) / 2),
+               width: Self.moreWidth, height: 18)
+    }
+
+    // Room kept at the end of the text, hovered or not, so titles do not
+    // shift when the ⋯ appears.
+    var textTrailingInset: CGFloat {
+        onChooseZone == nil ? 15 : bounds.width - moreRect.minX + 4
+    }
+
+    private var showsMore: Bool {
+        onChooseZone != nil && isEnabled && !isBusy && (isPointerHighlighted || isHighlighted)
+    }
+
+    func drawMoreButton() {
+        guard showsMore else { return }
+        let configuration = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        guard let icon = tintedSymbol("ellipsis", configuration: configuration, color: .secondaryLabelColor)
+        else { return }
+        let rect = moreRect
+        icon.draw(in: NSRect(x: round(rect.midX - icon.size.width / 2), y: round(rect.midY - icon.size.height / 2),
+                             width: icon.size.width, height: icon.size.height),
+                  from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+    }
+
+    override func drawRowContent() {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        (title as NSString).draw(
+            with: NSRect(x: 15, y: textOriginY, width: max(0, bounds.width - 15 - textTrailingInset), height: 18),
+            options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+            attributes: [.font: NSFont.systemFont(ofSize: textSize),
+                         .foregroundColor: isEnabled ? textColor : NSColor.tertiaryLabelColor,
+                         .paragraphStyle: style]
+        )
+        drawMoreButton()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        if let onChooseZone, isEnabled, moreRect.insetBy(dx: -6, dy: -5).contains(point) {
+            onChooseZone(self)
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard let onChooseZone, isEnabled else { return super.rightMouseDown(with: event) }
+        onChooseZone(self)
+    }
+
+    override func accessibilityPerformShowMenu() -> Bool {
+        guard let onChooseZone, isEnabled else { return false }
+        onChooseZone(self)
+        return true
+    }
 }
 
 // The first letters of an artist's first and last words: "Donato Wharton"
@@ -641,8 +760,10 @@ final class SearchResultButton: PlaylistMenuButton {
         }
         text.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: text.length))
         let textX = imageRect.maxX + 8
-        text.draw(with: NSRect(x: textX, y: textOriginY, width: bounds.width - textX - 15, height: 18),
+        text.draw(with: NSRect(x: textX, y: textOriginY, width: max(0, bounds.width - textX - textTrailingInset),
+                               height: 18),
                   options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        drawMoreButton()
     }
 }
 
@@ -821,6 +942,9 @@ final class MenuPopoverContainerView: NSView {
         didSet { needsDisplay = true }
     }
     var onHideZone: ((String) -> Void)?
+    // A right-click or Control-click on a zone's row: its options menu.
+    var onZoneMenu: ((String, NSEvent, NSView) -> Void)?
+    var onSetZoneRule: ((String, ZoneShowRule) -> Void)?
     private var hoveredHideZoneIdentifier: String?
     private var panelTrackingArea: NSTrackingArea?
 
@@ -915,8 +1039,30 @@ final class MenuPopoverContainerView: NSView {
         needsDisplay = true
     }
 
+    // The whole row, artwork to controls, above any open output list.
+    func zone(at point: NSPoint) -> CompactZoneDisplay? {
+        for (index, zone) in zones.enumerated()
+        where NSRect(x: 0, y: zoneY(index) - 4, width: bounds.width, height: 86).contains(point) {
+            return zone
+        }
+        return nil
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard let zone = zone(at: point), let onZoneMenu else {
+            super.rightMouseDown(with: event)
+            return
+        }
+        onZoneMenu(zone.identifier, event, self)
+    }
+
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        if event.modifierFlags.contains(.control), let zone = zone(at: point), let onZoneMenu {
+            onZoneMenu(zone.identifier, event, self)
+            return
+        }
         guard let zone = hideableZone(at: point) else {
             super.mouseDown(with: event)
             return
@@ -1132,14 +1278,10 @@ final class MenuPopoverContainerView: NSView {
             NSBezierPath(roundedRect: artworkRect, xRadius: 3, yRadius: 3).addClip()
             artwork.draw(in: artworkRect, from: .zero, operation: .sourceOver, fraction: 1)
             NSGraphicsContext.restoreGraphicsState()
-        } else if let fallbackArtwork = NSImage(systemSymbolName: "music.note", accessibilityDescription: "Now Playing") {
-            let size = NSSize(width: 24, height: 24)
-            fallbackArtwork.draw(
-                in: NSRect(x: artworkRect.midX - 12, y: artworkRect.midY - 12, width: size.width, height: size.height),
-                from: .zero,
-                operation: .sourceOver,
-                fraction: 0.65
-            )
+        } else {
+            // A plain tile a shade off the menu, like a picture still loading.
+            NSColor.labelColor.withAlphaComponent(0.08).setFill()
+            NSBezierPath(roundedRect: artworkRect, xRadius: 3, yRadius: 3).fill()
         }
 
         if showsHideOverlay {
@@ -1252,12 +1394,26 @@ final class ZoneSummaryAccessibilityView: NSView {
 
     // Hiding a zone is a click on its artwork; offer it to VoiceOver too.
     override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
-        guard zone?.canHide == true else { return nil }
-        return [NSAccessibilityCustomAction(name: "Hide") { [weak self] in
-            guard let self else { return false }
-            self.container?.onHideZone?(self.zoneIdentifier)
-            return true
-        }]
+        guard let zone else { return nil }
+        var actions: [NSAccessibilityCustomAction] = []
+        if zone.canHideUntilPlayed {
+            actions.append(NSAccessibilityCustomAction(name: "Hide Until It Plays") { [weak self] in
+                guard let self else { return false }
+                self.container?.onHideZone?(self.zoneIdentifier)
+                return true
+            })
+        }
+        let choices: [(String, ZoneShowRule)] = [
+            ("Show When Playing", .whilePlaying), ("Always Show", .always), ("Never Show", .never),
+        ]
+        for (name, rule) in choices where rule != zone.showRule {
+            actions.append(NSAccessibilityCustomAction(name: name) { [weak self] in
+                guard let self else { return false }
+                self.container?.onSetZoneRule?(self.zoneIdentifier, rule)
+                return true
+            })
+        }
+        return actions
     }
 
     // Clicks pass through to the drawn row underneath.
@@ -1310,7 +1466,15 @@ final class MenuSymbolButton: ZoneControlButton {
         wantsLayer = true
     }
 
+    // Dimmed rather than hidden when Roon does not allow the action, such as
+    // next on the last track, so the row keeps its shape.
+    func setControlEnabled(_ enabled: Bool) {
+        isEnabled = enabled
+        alphaValue = enabled ? 1 : 0.35
+    }
+
     override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
         setPressedAppearance(true)
         super.mouseDown(with: event)
         setPressedAppearance(false)
@@ -1356,7 +1520,7 @@ private struct RoonSettingsView: View {
         VStack(spacing: 0) {
             Form {
                 Section("Playback") {
-                    Picker("Fallback zone", selection: $controller.zoneID) {
+                    Picker(selection: $controller.zoneID) {
                         if !controller.hasSelectedZone {
                             Text(controller.zones.isEmpty ? "No zones available" : "Choose a zone")
                                 .tag(controller.zoneID)
@@ -1364,12 +1528,13 @@ private struct RoonSettingsView: View {
                         ForEach(controller.zones, id: \.identifier) { zone in
                             Text(zone.name).tag(zone.identifier)
                         }
+                    } label: {
+                        SettingLabel("Default zone", detail: "Used when nothing is playing.")
                     }
                     .pickerStyle(.menu)
                     .disabled(controller.zones.isEmpty)
-                    .help("Volume for Roon uses this zone when no zone is playing.")
 
-                    LabeledContent("Volume step") {
+                    LabeledContent {
                         HStack(spacing: 10) {
                             Slider(value: $controller.volumeStep, in: 1...25, step: 1) {
                                 Text("Volume step")
@@ -1383,26 +1548,88 @@ private struct RoonSettingsView: View {
                                 .frame(width: 54, alignment: .trailing)
                                 .accessibilityHidden(true)
                         }
-                        .help("Number of steps per volume adjustment on supported outputs.")
+                    } label: {
+                        SettingLabel("Volume step", detail: "Per press of − or +.")
                     }
                 }
-                .disabled(!controller.canEdit || controller.isSaving)
+                .disabled(!controller.canEdit)
 
-                Section("Menu Bar") {
-                    Toggle("Show volume number", isOn: $controller.showVolumeNumber)
-                    Toggle("Show mute control", isOn: $controller.showMuteControl)
+                Section("Menu") {
+                    Toggle("Show volume level", isOn: $controller.showVolumeNumber)
+                    Toggle("Show mute button", isOn: $controller.showMuteControl)
+                    Toggle(isOn: $controller.showSkipControls) {
+                        SettingLabel("Show previous and next", detail: "Also in the mini player.")
+                    }
                 }
 
-                Section("Search") {
-                    Toggle("Include streaming services", isOn: $controller.searchStreaming)
-                        .disabled(!controller.canEdit || controller.isSaving)
-                        .help("Search uses your Roon library only. Turn this on to also find music from the streaming services linked to Roon, such as Qobuz or TIDAL.")
+                Section {
+                    if controller.zones.isEmpty {
+                        Text("Your zones appear here once Volume for Roon connects to Roon.")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(controller.zonesByName, id: \.identifier) { zone in
+                        ZoneShowRow(controller: controller, zone: zone)
+                    }
+                    Picker(selection: $controller.miniPlayerShowsAllZones) {
+                        Text("Same as the menu").tag(false)
+                        Text("All zones").tag(true)
+                    } label: {
+                        SettingLabel("Mini player", detail: "All zones still leaves out those set to Never.")
+                    }
+                    .pickerStyle(.menu)
+                } header: {
+                    Text("Zones to Show")
+                } footer: {
+                    SettingFooter("For the menu and the mini player. You can also right-click a zone in the menu.")
                 }
 
-                Section("Startup") {
+                Section {
+                    Picker(selection: $controller.autoHideAfter) {
+                        ForEach(ZoneTiming.autoHideChoices, id: \.seconds) { choice in
+                            Text(choice.title).tag(choice.seconds)
+                        }
+                    } label: {
+                        SettingLabel("Hide automatically", detail: "For zones shown when playing.")
+                    }
+                    .pickerStyle(.menu)
+                    Picker(selection: $controller.hoverHideDelay) {
+                        ForEach(ZoneTiming.hoverHideChoices, id: \.seconds) { choice in
+                            Text(choice.title).tag(choice.seconds)
+                        }
+                    } label: {
+                        SettingLabel("Show Hide on hover", detail: "A button over the zone’s artwork.")
+                    }
+                    .pickerStyle(.menu)
+                } header: {
+                    Text("Hiding Quiet Zones")
+                } footer: {
+                    SettingFooter("A hidden zone comes back when music plays there again.")
+                }
+
+                Section("Library Search") {
+                    Toggle(isOn: $controller.searchStreaming) {
+                        SettingLabel("Include streaming services", detail: "Such as Qobuz or TIDAL, if linked to Roon.")
+                    }
+                    .disabled(!controller.canEdit)
+                }
+
+                Section("General") {
                     Toggle("Open at login", isOn: $controller.openAtLogin)
-                        .disabled(!controller.canEdit || controller.isSaving)
+                        .disabled(!controller.canEdit)
                 }
+
+                Section {
+                    Toggle(isOn: $controller.checksForUpdates) {
+                        SettingLabel("Check for updates automatically", detail: "Once a day, from GitHub. Sends no personal data.")
+                    }
+                    LabeledContent("Version \(controller.appVersion)") {
+                        Button("Check Now", action: controller.checkForUpdates)
+                            .accessibilityLabel("Check for Updates Now")
+                    }
+                } header: {
+                    Text("Updates")
+                }
+                .disabled(!controller.canCheckForUpdates)
 
                 Section("Connection") {
                     LabeledContent("Roon", value: controller.connection)
@@ -1421,6 +1648,24 @@ private struct RoonSettingsView: View {
                     }
                     .buttonStyle(.bordered)
                     .disabled(controller.isSaving || controller.isRestarting)
+                }
+
+                // An address to copy rather than a mailto link, which would open
+                // Mail even for people who use webmail.
+                Section {
+                    LabeledContent("Email") {
+                        HStack(spacing: 8) {
+                            Text(feedbackAddress)
+                                .textSelection(.enabled)
+                            Button("Copy", action: controller.copyFeedbackAddress)
+                                .buttonStyle(.bordered)
+                                .accessibilityLabel("Copy Email Address")
+                        }
+                    }
+                } header: {
+                    Text("Feedback")
+                } footer: {
+                    SettingFooter("Report a bug, ask for a feature or say what you think. For a problem, say which version you have and paste in Copy Diagnostics.")
                 }
             }
             .formStyle(.grouped)
@@ -1445,11 +1690,6 @@ private struct RoonSettingsView: View {
                     .disabled(controller.isSaving || controller.isRestarting)
 
                     Spacer(minLength: 8)
-
-                    Button(controller.isSaving ? "Saving…" : "Save Changes", action: controller.save)
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(!controller.canSave)
-                        .fixedSize()
                 }
                 .buttonStyle(.bordered)
             }
@@ -1461,6 +1701,75 @@ private struct RoonSettingsView: View {
     private var stepLabel: String {
         let count = Int(controller.volumeStep)
         return count == 1 ? "1 step" : "\(count) steps"
+    }
+}
+
+// A setting's name with a short description under it, as System Settings does.
+private struct SettingLabel: View {
+    let title: String
+    let detail: String
+
+    init(_ title: String, detail: String) {
+        self.title = title
+        self.detail = detail
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+            Text(detail)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private struct SettingFooter: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(text)
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+// One zone in Settings → Zones to Show: its name, a note while it is hidden
+// until it plays, and when it shows.
+private struct ZoneShowRow: View {
+    @ObservedObject var controller: SetupWindowController
+    let zone: RoonZoneSnapshot
+
+    var body: some View {
+        let identifier = zone.identifier ?? ""
+        Picker(selection: Binding(
+            get: { controller.zoneVisibility.rule(for: identifier) },
+            set: { controller.setZoneShowRule($0, for: identifier) }
+        )) {
+            ForEach(ZoneShowRule.allCases, id: \.self) { rule in
+                Text(rule.title).tag(rule)
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(zone.name)
+                if controller.zoneVisibility.hiddenUntilPlayed.contains(identifier) {
+                    HStack(spacing: 6) {
+                        Text("Hidden until it plays")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Show") { controller.showHiddenZone(identifier) }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                    }
+                }
+            }
+        }
+        .pickerStyle(.menu)
+        .accessibilityLabel("Show \(zone.name)")
     }
 }
 
@@ -1480,6 +1789,55 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
     }
     @Published var showMuteControl = userDefaultBool(showMuteControlKey, default: true) {
         didSet { saveAppearance(showMuteControl, key: showMuteControlKey, previous: oldValue) }
+    }
+    @Published var showSkipControls = userDefaultBool(showSkipControlsKey, default: true) {
+        didSet { saveAppearance(showSkipControls, key: showSkipControlsKey, previous: oldValue) }
+    }
+    @Published var miniPlayerShowsAllZones = userDefaultBool(miniPlayerShowsAllZonesKey, default: false) {
+        didSet { saveAppearance(miniPlayerShowsAllZones, key: miniPlayerShowsAllZonesKey, previous: oldValue) }
+    }
+    // Sparkle keeps this setting itself.
+    @Published var checksForUpdates = AppUpdater.shared.checksAutomatically {
+        didSet { AppUpdater.shared.checksAutomatically = checksForUpdates }
+    }
+    var canCheckForUpdates: Bool { AppUpdater.shared.isRunning }
+    var appVersion: String { AppUpdater.shared.currentVersion }
+
+    func checkForUpdates() {
+        AppUpdater.shared.checkForUpdates()
+    }
+
+    // Applied as soon as it changes, like the Menu Bar switches.
+    @Published private(set) var zoneVisibility = storedZoneVisibility()
+    private var zoneVisibilityObserver: NSObjectProtocol?
+    @Published var hoverHideDelay = storedHoverHideDelay() ?? ZoneTiming.off {
+        didSet { saveZoneTiming(hoverHideDelay, key: hoverHideDelayKey, previous: oldValue) }
+    }
+    @Published var autoHideAfter = storedZoneVisibility().autoHideAfter ?? ZoneTiming.off {
+        didSet { saveZoneTiming(autoHideAfter, key: autoHideQuietZonesKey, previous: oldValue) }
+    }
+
+    private func saveZoneTiming(_ value: Int, key: String, previous: Int) {
+        guard value != previous else { return }
+        UserDefaults.standard.set(value, forKey: key)
+        zoneVisibility.autoHideAfter = ZoneTiming.autoHideAfter(stored: autoHideAfter)
+        NotificationCenter.default.post(name: zoneVisibilityChangedNotification, object: self)
+    }
+
+    var zonesByName: [RoonZoneSnapshot] {
+        zones.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    func setZoneShowRule(_ rule: ZoneShowRule, for identifier: String) {
+        guard !identifier.isEmpty else { return }
+        zoneVisibility.rules[identifier] = rule == .whilePlaying ? nil : rule
+        zoneVisibility.hiddenUntilPlayed.remove(identifier)
+        saveZoneVisibility(zoneVisibility, sender: self)
+    }
+
+    func showHiddenZone(_ identifier: String) {
+        zoneVisibility.hiddenUntilPlayed.remove(identifier)
+        saveZoneVisibility(zoneVisibility, sender: self)
     }
     @Published private(set) var connection = "Checking…"
     @Published private(set) var connectionDetail: String?
@@ -1522,9 +1880,19 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
         )
         self.init(window: window)
         self.onSaved = onSaved
-        window.title = "Volume for Roon Settings"
+        window.title = "Settings"
         window.delegate = self
         window.contentView = NSHostingView(rootView: RoonSettingsView(controller: self))
+        // Hide or a right-click choice in the menu while Settings is open.
+        zoneVisibilityObserver = NotificationCenter.default.addObserver(
+            forName: zoneVisibilityChangedNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            let sender = (notification.object as AnyObject?).map(ObjectIdentifier.init)
+            Task { @MainActor in
+                guard let self, sender != ObjectIdentifier(self) else { return }
+                self.zoneVisibility = storedZoneVisibility()
+            }
+        }
     }
 
     func show(on screen: NSScreen?) {
@@ -1628,6 +1996,10 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
     }
 
     func save() {
+        if isSaving, hasChanges {
+            savesAgain = true
+            return
+        }
         guard canSave else { return }
         var changes: [String: Any] = [:]
         let selectedZone = zones.first { $0.identifier == zoneID }
@@ -1638,35 +2010,63 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
         let updateLoginItem = openAtLogin != savedOpenAtLogin || loginItemNeedsUpdate
         if updateLoginItem { changes["openAtLogin"] = openAtLogin }
         if searchStreaming != savedSearchStreaming { changes["searchStreaming"] = searchStreaming }
+        // What this save sends. A change made while it is on its way is
+        // still unsaved afterwards, so the next save picks it up.
+        let sent = (zoneID: zoneID, volumeStep: volumeStep, openAtLogin: openAtLogin, searchStreaming: searchStreaming)
 
         isSaving = true
         feedback = nil
         Task {
-            defer { isSaving = false }
+            defer {
+                isSaving = false
+                // Something changed while this save was on its way.
+                if savesAgain {
+                    savesAgain = false
+                    save()
+                }
+            }
             guard await RoonLink.post("/settings", body: changes) != nil else {
-                feedback = "Could not save. Check the connection and try again."
+                feedback = "Couldn’t save the change. Check the connection and try again."
                 return
             }
-            savedZoneID = zoneID
-            savedVolumeStep = volumeStep
-            savedOpenAtLogin = openAtLogin
-            savedSearchStreaming = searchStreaming
-            loginItemNeedsUpdate = updateLoginItem && !setOpenAtLogin(openAtLogin)
+            savedZoneID = sent.zoneID
+            savedVolumeStep = sent.volumeStep
+            savedOpenAtLogin = sent.openAtLogin
+            savedSearchStreaming = sent.searchStreaming
+            loginItemNeedsUpdate = updateLoginItem && !setOpenAtLogin(sent.openAtLogin)
             feedback = loginItemNeedsUpdate
                 ? "Allow Volume for Roon in System Settings → General → Login Items."
-                : "Changes saved"
+                : nil
             onSaved?()
         }
     }
 
+    // Settings apply as they change, as in System Settings. A short wait lets
+    // a slider drag or a quick run of changes go out as one save.
+    private var pendingSave: DispatchWorkItem?
+    private var savesAgain = false
+
     private func clearFeedbackIfChanged(_ changed: Bool) {
-        if changed && hasChanges { feedback = nil }
+        guard changed, hasChanges else { return }
+        feedback = nil
+        pendingSave?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in self?.save() }
+        }
+        pendingSave = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
     }
 
     private func saveAppearance(_ value: Bool, key: String, previous: Bool) {
         guard value != previous else { return }
         UserDefaults.standard.set(value, forKey: key)
         NotificationCenter.default.post(name: appearanceChangedNotification, object: nil)
+    }
+
+    func copyFeedbackAddress() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(feedbackAddress, forType: .string)
+        feedback = "Email address copied"
     }
 
     func copyDiagnostics() {
@@ -1742,6 +2142,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     var compactDisplayedZoneIDs = Set<String>()
     var compactZonePlayButtons: [String: NSButton] = [:]
     var compactZoneMuteButtons: [String: NSButton] = [:]
+    var compactZoneSkipButtons: [String: [ControlAction: MenuSymbolButton]] = [:]
+    // Where each zone's controls were placed, so a change that moves them
+    // rebuilds the menu instead of drawing the volume over the wrong buttons.
+    var compactZoneLayouts: [String: [CGFloat]] = [:]
     var zoneArtworkImages: [String: NSImage] = [:]
     var zoneArtworkKeys: [String: String] = [:]
     var artworkImagesByKey: [String: NSImage] = [:]
@@ -1758,7 +2162,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     var isLoadingCompactPlaylists = false
     var compactPlaylistLoadFailed = false
     var isCompactPlaylistListExpanded = false
-    var compactPlaylistZoneChoiceTitle: String?
     private var isStartingPlayback = false
     var compactPlaylistScrollOffset: CGFloat = 0
     var compactPlaylistQuery = ""
@@ -1769,17 +2172,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     private var librarySearchTask: Task<Void, Never>?
     private weak var compactPlaylistScrollView: PlaylistScrollView?
     var isCompactRandomAlbumZoneChoiceVisible = false
-    var hiddenCompactZoneIDs = Set(UserDefaults.standard.stringArray(forKey: hiddenCompactZoneIDsKey) ?? [])
+    var zoneVisibility = storedZoneVisibility()
+    var hoverHideDelay = storedHoverHideDelay()
+    var hiddenCompactZoneIDs: Set<String> {
+        get { zoneVisibility.hiddenUntilPlayed }
+        set { zoneVisibility.hiddenUntilPlayed = newValue }
+    }
 
     private func saveHiddenCompactZoneIDs() {
         guard !isSimulatorLaunch else { return }
-        UserDefaults.standard.set(Array(hiddenCompactZoneIDs), forKey: hiddenCompactZoneIDsKey)
+        saveZoneVisibility(zoneVisibility, sender: self)
     }
     var compactStatusAnimationTimer: Timer?
     var compactStatusAnimationTick = 0
     var isPendingStatusPollScheduled = false
     var showVolumeNumber = userDefaultBool(showVolumeNumberKey, default: true)
     var showMuteControl = userDefaultBool(showMuteControlKey, default: true)
+    var showSkipControls = userDefaultBool(showSkipControlsKey, default: true)
+    var miniPlayerShowsAllZones = userDefaultBool(miniPlayerShowsAllZonesKey, default: false)
     var pollTimer: Timer?
     var logTrimTimer: Timer?
     var isPolling = false
@@ -1791,6 +2201,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     var hasSyncedOpenAtLogin = false
     var setupGuideController: SetupGuideWindowController?
     var menuNotice: MenuNotice?
+    // The notice about Roon itself; an update notice shows only without one.
+    var roonMenuNotice: MenuNotice?
     var noticeHeight: CGFloat = 0
     var hasHandledFirstStatus = false
     var isRoonReady = false
@@ -1834,6 +2246,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             startSimulation(exportTo: nil)
         } else {
             PlaybackService.shared.start()
+            AppUpdater.shared.onAvailableVersionChange = { [weak self] _ in
+                guard let self else { return }
+                self.applyMenuNotice(self.roonMenuNotice)
+            }
+            AppUpdater.shared.start()
         }
 
         makeMenuBarImage()
@@ -1854,7 +2271,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             name: appearanceChangedNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(zoneVisibilityChanged(_:)),
+            name: zoneVisibilityChangedNotification,
+            object: nil
+        )
+    }
 
+    // A change made in Settings. The menu's own changes are already applied.
+    @objc private func zoneVisibilityChanged(_ notification: Notification) {
+        guard (notification.object as AnyObject?) !== self, !isSimulatorLaunch else { return }
+        zoneVisibility = storedZoneVisibility()
+        hoverHideDelay = storedHoverHideDelay()
+        rebuildCompactPopoverContent()
+        updateMiniPlayer()
     }
 
     // Opening the app again from Finder, Spotlight or Launchpad. A menu bar app
@@ -2042,7 +2473,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         simulatorWindows?.updatePreview()
     }
 
-    @MainActor private func applyMenuNotice(_ notice: MenuNotice?) {
+    @MainActor private func applyMenuNotice(_ roonNotice: MenuNotice?) {
+        roonMenuNotice = roonNotice
+        let notice = roonNotice ?? AppUpdater.shared.availableVersion.map { .updateAvailable(version: $0) }
         if notice != menuNotice {
             menuNotice = notice
             noticeHeight = notice.map(menuNoticeHeight) ?? 0
@@ -2123,6 +2556,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 guard let self else { return }
                 if self.isSystemPanelVisible { self.compactPanelContentView?.window?.close() }
                 self.showSetupGuide(resume: true)
+            },
+            showUpdate: { [weak self] in
+                if self?.isSystemPanelVisible == true { self?.compactPanelContentView?.window?.close() }
+                AppUpdater.shared.checkForUpdates()
             },
             restartHelper: { [weak self] in
                 PlaybackService.shared.stop()
@@ -2359,8 +2796,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     @objc private func appearanceChanged() {
         showVolumeNumber = userDefaultBool(showVolumeNumberKey, default: true)
         showMuteControl = userDefaultBool(showMuteControlKey, default: true)
+        showSkipControls = userDefaultBool(showSkipControlsKey, default: true)
+        miniPlayerShowsAllZones = userDefaultBool(miniPlayerShowsAllZonesKey, default: false)
         clearCompactViewReferences()
         refreshNowPlayingIfNeeded()
+        updateMiniPlayer()
     }
 
     @MainActor private func showSetup(on screen: NSScreen?) {
@@ -2376,20 +2816,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
 
     private func clearCompactViewReferences() {
         compactDisplayedZoneIDs.removeAll()
+        compactZoneLayouts.removeAll()
         compactZonePlayButtons.removeAll()
         compactZoneMuteButtons.removeAll()
+        compactZoneSkipButtons.removeAll()
     }
 
     fileprivate func systemPanelDidAppear() {
         isSystemPanelVisible = true
         panelScreen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
         isCompactPlaylistListExpanded = false
-        compactPlaylistZoneChoiceTitle = nil
         compactPlaylistScrollOffset = 0
         compactPlaylistQuery = ""
         resetLibrarySearch()
         isCompactRandomAlbumZoneChoiceVisible = false
         installKeyboardMonitor()
+        // The menu was built when it last closed; catch up with what changed since.
+        updateCompactPopoverVolume()
         refreshNowPlayingIfNeeded()
         pollStatus()
         Task { @MainActor in self.updatePollInterval() }
@@ -2419,8 +2862,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     private var awaitingPlayback: (move: PlaybackMove, order: [String], origin: RoonZoneSnapshot)?
     private var transferFailed = false
 
+    // Zones set to Never are left out here too, as in Library and the mini player.
     private var transferTargets: [RoonZoneSnapshot] {
-        availableZones.filter { $0.zoneID != nil && $0.zoneID != transferSource }
+        availableZones.filter { zone in
+            guard zone.zoneID != nil, zone.zoneID != transferSource else { return false }
+            return zone.identifier.map { zoneVisibility.rule(for: $0) != .never } ?? true
+        }
     }
 
     fileprivate var transferHeight: CGFloat {
@@ -2452,7 +2899,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         view.addSubview(button)
         guard expanded else { return }
 
-        let drawer = NSView(frame: NSRect(x: 0, y: rowY - transferHeight, width: 300, height: transferHeight))
+        let drawer = NSView(frame: NSRect(x: 0, y: rowY - transferHeight, width: compactMenuWidth, height: transferHeight))
         drawer.wantsLayer = true
         drawer.layer?.masksToBounds = true
         view.drawer = drawer
@@ -2466,19 +2913,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         let title = NSTextField(labelWithString: heading)
         title.font = .systemFont(ofSize: 12, weight: .bold)
         title.textColor = .labelColor
-        title.frame = NSRect(x: 13, y: transferHeight - 42, width: 270, height: 18)
+        title.frame = NSRect(x: 13, y: transferHeight - 42, width: compactMenuWidth - 30, height: 18)
         drawer.addSubview(title)
         guard !targets.isEmpty else { return }
 
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0,
-                                                 width: 300, height: transferHeight - 48))
+                                                 width: compactMenuWidth, height: transferHeight - 48))
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = targets.count > 6
         scroll.autohidesScrollers = true
-        let list = FlippedPlaylistView(frame: NSRect(x: 0, y: 0, width: 300, height: CGFloat(targets.count) * 32))
+        let list = FlippedPlaylistView(frame: NSRect(x: 0, y: 0, width: compactMenuWidth, height: CGFloat(targets.count) * 32))
         for (index, zone) in targets.enumerated() {
             guard let id = zone.zoneID else { continue }
-            let row = OutputMenuButton(frame: NSRect(x: 0, y: CGFloat(index) * 32, width: 300, height: 32))
+            let row = OutputMenuButton(frame: NSRect(x: 0, y: CGFloat(index) * 32, width: compactMenuWidth, height: 32))
             row.isCurrent = id == source
             // Mark the chosen output while Roon moves playback to it.
             row.showsRestingBackground = transferring && id == pendingTransferTarget
@@ -2575,7 +3022,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         guard frame.maxY > menuBarBottom - 24, frame.maxY <= screen.frame.maxY,
               screen.frame.minX...screen.frame.maxX ~= frame.midX else { return }
         let top = frame.maxY
-        frame.size.height = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 300, height: height)).height
+        frame.size.height = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: compactMenuWidth, height: height)).height
         frame.origin.y = top - frame.height
         guard frame.minY >= screen.visibleFrame.minY else { return }
         guard frame != window.frame else { return }
@@ -2635,6 +3082,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         isCompactPlaylistListExpanded ? compactPlaylistAreaHeight : 0
     }
 
+    // 300 points, or wider when a zone's controls need it: previous and next
+    // with the volume number take the row past 300. Widths come from the
+    // reserved volume slot, so the menu does not change width as volume moves.
+    var compactMenuWidth: CGFloat {
+        let widest = displayedCompactZones().map { compactZoneDisplay($0).controlsTrailingEdge }.max() ?? 0
+        return max(300, ceil(widest + 15))
+    }
+
+    // Every zone is hidden or set to Never, so say so instead of showing nothing.
+    private var showsNoZonesMessage: Bool {
+        menuNotice == nil && isRoonReady && displayedCompactZones().isEmpty
+    }
+    private let noZonesMessageHeight: CGFloat = 64
+
     fileprivate func compactPopoverSize() -> NSSize {
         let count = displayedCompactZones().count
         let sectionHeight: CGFloat = 72
@@ -2643,9 +3104,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         let footerHeight = compactFooterHeight + compactFooterBottomInset + playlistHeight
         let zonePadding: CGFloat = count > 0 ? 32 : 0
         return NSSize(
-            width: 300,
+            width: compactMenuWidth,
             height: CGFloat(count) * sectionHeight + separatorHeight + zonePadding + footerHeight + transferHeight
-                + noticeHeight
+                + noticeHeight + (showsNoZonesMessage ? noZonesMessageHeight : 0)
         )
     }
 
@@ -2658,33 +3119,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     }
 
     private func displayedCompactZones() -> [RoonZoneSnapshot] {
-        let availableByID = availableZonesByID
-        let retainedZones = compactZoneOrder.compactMap { identifier in
-            hiddenCompactZoneIDs.contains(identifier) ? nil : availableByID[identifier]
-        }
-        if !retainedZones.isEmpty { return retainedZones }
-        let visiblePlayingZones = playingZones.filter { zone in
-            guard let identifier = zone.identifier else { return true }
-            return !hiddenCompactZoneIDs.contains(identifier)
-        }
-        if !visiblePlayingZones.isEmpty { return visiblePlayingZones }
-        if let controlledIdentifier = controlledZone?.identifier,
-           let fullZone = availableByID[controlledIdentifier] {
-            return [fullZone]
-        }
-        if let controlledZone, controlledZone.identifier != nil { return [controlledZone] }
-        return []
+        zoneVisibility.menuZones(available: availableZones, playOrder: compactZoneOrder,
+                                 playing: playingZones, controlled: controlledZone)
     }
 
     private func restoreVisibleActiveAndDefaultZones() {
-        let protectedIDs = Set(availableZones.compactMap { zone -> String? in
-            guard zone.isPlaying || zone.isDefault else { return nil }
-            return zone.identifier
-        })
-        let nextHiddenIDs = hiddenCompactZoneIDs.subtracting(protectedIDs)
-        guard nextHiddenIDs != hiddenCompactZoneIDs else { return }
-        hiddenCompactZoneIDs = nextHiddenIDs
+        guard zoneVisibility.restore(availableZones) else { return }
         saveHiddenCompactZoneIDs()
+    }
+
+    // Right-click on a zone: hide it for now, or choose how it shows from
+    // now on. The same choices are in Settings → Zones to Show.
+    private func showZoneMenu(for identifier: String, with event: NSEvent, in view: NSView) {
+        guard let zone = availableZonesByID[identifier] else { return }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let hide = NSMenuItem(title: "Hide Until It Plays", action: #selector(zoneMenuHide(_:)), keyEquivalent: "")
+        hide.target = self
+        hide.representedObject = identifier
+        hide.isEnabled = ZoneVisibility.canHideUntilPlayed(zone)
+        if zone.isPlayingOrLoading {
+            hide.toolTip = "A zone can be hidden once it stops playing."
+        } else if zone.isDefault {
+            hide.toolTip = "This is the zone the menu controls when nothing is playing. Choose Never to hide it."
+        }
+        menu.addItem(hide)
+        menu.addItem(.separator())
+        let heading = NSMenuItem(title: "Show \(zone.name)", action: nil, keyEquivalent: "")
+        heading.isEnabled = false
+        menu.addItem(heading)
+        let current = zoneVisibility.rule(for: identifier)
+        for rule in ZoneShowRule.allCases {
+            let item = NSMenuItem(title: rule.title, action: #selector(zoneMenuSetRule(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = [identifier, rule.rawValue]
+            item.state = rule == current ? .on : .off
+            item.indentationLevel = 1
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let settings = NSMenuItem(title: "Zone Settings…", action: #selector(zoneMenuOpenSettings(_:)), keyEquivalent: "")
+        settings.target = self
+        menu.addItem(settings)
+        NSMenu.popUpContextMenu(menu, with: event, for: view)
+    }
+
+    @objc private func zoneMenuHide(_ sender: NSMenuItem) {
+        guard let identifier = sender.representedObject as? String else { return }
+        hideCompactZone(identifier)
+    }
+
+    @objc private func zoneMenuSetRule(_ sender: NSMenuItem) {
+        guard let values = sender.representedObject as? [String], values.count == 2,
+              let rule = ZoneShowRule(rawValue: values[1]) else { return }
+        setZoneShowRule(rule, for: values[0])
+    }
+
+    @MainActor @objc private func zoneMenuOpenSettings(_ sender: NSMenuItem) {
+        showSetup(on: compactPanelContentView?.window?.screen)
+    }
+
+    // From a zone's right-click menu. Choosing how a zone shows also undoes Hide.
+    private func setZoneShowRule(_ rule: ZoneShowRule, for identifier: String) {
+        guard !identifier.isEmpty else { return }
+        zoneVisibility.rules[identifier] = rule == .whilePlaying ? nil : rule
+        zoneVisibility.hiddenUntilPlayed.remove(identifier)
+        saveHiddenCompactZoneIDs()
+        rebuildCompactPopoverContent()
+        updateMiniPlayer()
     }
 
     private func updateCompactZoneOrder(transferredFromZoneIDs: Set<String>) {
@@ -2794,8 +3296,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         if showMuteControl {
             controls.append(MenuControl(title: isZoneMuted ? "Unmute" : "Mute", symbol: isZoneMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", action: .mute))
         }
+        if showSkipControls {
+            controls.append(MenuControl(title: "Previous Track", symbol: "backward.fill", action: .previous,
+                                        enabled: zone.canPrevious))
+        }
         controls.append(MenuControl(title: isZonePlaying ? "Pause" : "Play", symbol: isZonePlaying ? "pause.fill" : "play.fill", action: .playPause))
+        if showSkipControls {
+            controls.append(MenuControl(title: "Next Track", symbol: "forward.fill", action: .next,
+                                        enabled: zone.canNext))
+        }
         return controls
+    }
+
+    // The mini player's skip symbols, at the size that matches the menu's
+    // play and pause.
+    private func skipControlImage(_ symbol: String, title: String) -> NSImage? {
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
+            .withSymbolConfiguration(.init(pointSize: 9.5, weight: .regular))
+        image?.isTemplate = true
+        return image
     }
 
     private func compactControlImage(for control: MenuControl) -> NSImage? {
@@ -2813,6 +3332,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             return bundledTemplateImage("compact-speaker")
         case .playPause:
             return bundledTemplateImage(control.symbol == "pause.fill" ? "compact-pause" : "compact-play")
+        case .previous, .next:
+            return skipControlImage(control.symbol, title: control.title)
         }
     }
 
@@ -2827,13 +3348,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             volume: showVolumeNumber && zone.hasVolume ? zoneVolumeText(zone) : "",
             artwork: zoneArtworkImages[identifier],
             controlCount: zoneControls(zone).count,
+            volumeIsDecibels: zone.volumeType == "db",
             pendingText: compactPendingStatuses[identifier].map {
                 $0.isFailed ? "Could not pause" : "Pausing" + String(repeating: ".", count: $0.dotCount)
             },
             pendingAlpha: compactPendingStatuses[identifier]?.alpha ?? 0,
-            canHide: !zone.isDefault
-                && !zone.isPlaying
-                && zone.inactiveSeconds >= compactZoneHideThreshold
+            canHide: ZoneVisibility.offersHoverHide(zone, after: hoverHideDelay),
+            canHideUntilPlayed: ZoneVisibility.canHideUntilPlayed(zone),
+            showRule: zoneVisibility.rule(for: identifier)
         )
     }
 
@@ -2858,11 +3380,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         container.onHideZone = { [weak self] identifier in
             self?.hideCompactZone(identifier)
         }
+        container.onZoneMenu = { [weak self] identifier, event, view in
+            self?.showZoneMenu(for: identifier, with: event, in: view)
+        }
+        container.onSetZoneRule = { [weak self] identifier, rule in
+            self?.setZoneShowRule(rule, for: identifier)
+        }
         compactPanelContentView = container
         if let menuNotice {
             let notice = NSHostingView(rootView: MenuNoticeView(notice: menuNotice, actions: menuNoticeActions))
             notice.frame = NSRect(x: 0, y: frame.height - noticeHeight, width: frame.width, height: noticeHeight)
             container.addSubview(notice)
+        }
+        if showsNoZonesMessage {
+            let message = NSHostingView(rootView: NoZonesShownView { [weak self] in
+                self?.showSetup(on: self?.compactPanelContentView?.window?.screen)
+            })
+            message.frame = NSRect(x: 0, y: frame.height - noZonesMessageHeight,
+                                   width: frame.width, height: noZonesMessageHeight)
+            container.addSubview(message)
         }
 
         for (index, zone) in zones.enumerated() {
@@ -2873,6 +3409,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 addTransferButton(source, name: zoneName, rowY: rowY, in: container)
             }
             let display = compactZoneDisplay(zone)
+            compactZoneLayouts[identifier] = compactZoneLayout(zone, display: display)
             let summary = ZoneSummaryAccessibilityView(
                 frame: NSRect(x: 15, y: rowY + 22, width: container.bounds.width - 30, height: 52)
             )
@@ -2890,9 +3427,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 button.toolTip = "\(control.title) \(zoneName)"
                 button.setAccessibilityLabel(button.toolTip)
                 button.image = compactControlImage(for: control)
+                button.setControlEnabled(control.enabled)
                 container.addSubview(button)
                 if control.action == .playPause { compactZonePlayButtons[identifier] = button }
                 if control.action == .mute { compactZoneMuteButtons[identifier] = button }
+                if control.action == .previous || control.action == .next {
+                    compactZoneSkipButtons[identifier, default: [:]][control.action] = button
+                }
             }
         }
 
@@ -2989,11 +3530,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         hiddenCompactZoneIDs.insert(identifier)
         saveHiddenCompactZoneIDs()
         rebuildCompactPopoverContent()
+        updateMiniPlayer()
     }
 
     @objc private func toggleCompactPlaylists() {
         isCompactPlaylistListExpanded.toggle()
-        compactPlaylistZoneChoiceTitle = nil
         compactPlaylistScrollOffset = 0
         compactPlaylistQuery = ""
         resetLibrarySearch()
@@ -3098,7 +3639,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     @objc private func compactPlaylistSearchChanged(_ sender: NSSearchField) {
         guard sender.stringValue != compactPlaylistQuery else { return }
         compactPlaylistQuery = sender.stringValue
-        compactPlaylistZoneChoiceTitle = nil
         compactPlaylistScrollOffset = 0
         scheduleLibrarySearch()
         if let scrollView = compactPlaylistScrollView { fillPlaylistRows(in: scrollView) }
@@ -3210,7 +3750,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     private func fillPlaylistRows(in scrollView: PlaylistScrollView) {
         let width = scrollView.frame.width
         let rows = playlistRows
-        let showsZoneChoice = choosablePlayingZones.count > 1
         let documentView = FlippedPlaylistView(frame: NSRect(x: 0, y: 0, width: width, height: 0))
         var y: CGFloat = 0
         for row in rows {
@@ -3230,35 +3769,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 button.isEnabled = false
                 documentView.addSubview(button)
             case .playlist(let title):
-                if showsZoneChoice, title == compactPlaylistZoneChoiceTitle {
-                    documentView.addSubview(makePlaylistZoneChoiceRow(playlistTitle: title, result: nil, y: y, width: width))
-                } else {
-                    let button = PlaylistMenuButton(frame: NSRect(x: 0, y: y, width: width, height: compactPlaylistRowHeight))
-                    button.title = title
-                    button.playlistTitle = title
-                    configurePlaylistRow(button, label: "Play \(title)")
-                    documentView.addSubview(button)
-                }
+                let button = PlaylistMenuButton(frame: NSRect(x: 0, y: y, width: width, height: compactPlaylistRowHeight))
+                button.title = title
+                button.playlistTitle = title
+                configurePlaylistRow(button, label: "Play \(title)")
+                documentView.addSubview(button)
             case .result(let result):
-                if showsZoneChoice, result.choiceKey == compactPlaylistZoneChoiceTitle {
-                    documentView.addSubview(makePlaylistZoneChoiceRow(playlistTitle: result.title, result: result, y: y, width: width))
-                } else {
-                    let button = SearchResultButton(frame: NSRect(x: 0, y: y, width: width, height: compactPlaylistRowHeight))
-                    button.title = result.title
-                    button.playlistTitle = result.title
-                    button.searchResult = result
-                    let verb = result.section == "Artists" ? "Shuffle" : "Play"
-                    configurePlaylistRow(button, label: "\(verb) \(result.title)")
-                    button.toolTip = result.section == "Artists" ? "Shuffle \(result.title)" : nil
-                    if let key = result.imageKey {
-                        if let image = SearchArtwork.shared.cachedImage(key) {
-                            button.thumbnail = image
-                        } else {
-                            SearchArtwork.shared.load(key) { [weak button] image in button?.thumbnail = image }
-                        }
+                let button = SearchResultButton(frame: NSRect(x: 0, y: y, width: width, height: compactPlaylistRowHeight))
+                button.title = result.title
+                button.playlistTitle = result.title
+                button.searchResult = result
+                let verb = result.section == "Artists" ? "Shuffle" : "Play"
+                configurePlaylistRow(button, label: "\(verb) \(result.title)")
+                button.toolTip = result.section == "Artists" ? "Shuffle \(result.title)" : nil
+                if let key = result.imageKey {
+                    if let image = SearchArtwork.shared.cachedImage(key) {
+                        button.thumbnail = image
+                    } else {
+                        SearchArtwork.shared.load(key) { [weak button] image in button?.thumbnail = image }
                     }
-                    documentView.addSubview(button)
                 }
+                documentView.addSubview(button)
             }
             y += compactPlaylistRowHeight
         }
@@ -3269,17 +3800,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         let maxOffset = max(0, documentHeight - compactPlaylistViewportHeight)
         scrollView.contentView.scroll(to: NSPoint(x: 0, y: min(compactPlaylistScrollOffset, maxOffset)))
         scrollView.reflectScrolledClipView(scrollView.contentView)
-
-        // After Return opens a zone choice, keep the keyboard on it. Wait a turn,
-        // so the row under the pointer does not take the highlight back.
-        if selectsFirstZoneAfterRebuild, compactPlaylistZoneChoiceTitle != nil {
-            selectsFirstZoneAfterRebuild = false
-            DispatchQueue.main.async { [weak self] in
-                guard let self, let first = self.keyboardPlaylistItems.first(where: { $0 is PlaylistZoneButton })
-                else { return }
-                self.highlightKeyboardItem(first)
-            }
-        }
     }
 
     private func configurePlaylistRow(_ button: PlaylistMenuButton, label: String) {
@@ -3288,46 +3808,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         button.target = self
         button.action = #selector(compactPlaylistClicked(_:))
         button.setAccessibilityLabel(label)
+        button.onChooseZone = { [weak self] row in self?.showLibraryZoneMenu(for: row) }
     }
 
-    private func makePlaylistZoneChoiceRow(
-        playlistTitle: String,
-        result: LibrarySearchResult?,
-        y: CGFloat,
-        width: CGFloat
-    ) -> NSView {
-        let zones = playingZones
-        let row = NSView(frame: NSRect(x: 0, y: y, width: width, height: compactPlaylistRowHeight))
-        let gap: CGFloat = 5
-        let horizontalInset: CGFloat = 5
-        let buttonWidth = (width - horizontalInset * 2 - gap * CGFloat(zones.count - 1)) / CGFloat(zones.count)
-        for (zoneIndex, zone) in zones.enumerated() {
-            guard let identifier = zone.identifier else { continue }
-            let zoneName = zone.name
-            let button = PlaylistZoneButton(
-                frame: NSRect(
-                    x: horizontalInset + CGFloat(zoneIndex) * (buttonWidth + gap),
-                    y: 0,
-                    width: buttonWidth,
-                    height: compactPlaylistRowHeight
-                )
-            )
-            button.title = zoneName
-            button.playlistTitle = playlistTitle
-            button.searchResult = result
-            button.zoneIdentifier = identifier
-            button.textOriginY = 5
-            button.textSize = 11
-            button.centersTitle = true
-            button.showsRestingBackground = true
-            button.hoverInsetX = 0
-            button.hoverInsetY = 2
-            button.target = self
-            button.action = #selector(compactPlaylistZoneClicked(_:))
-            button.setAccessibilityLabel("Play \(playlistTitle) on \(zoneName)")
-            row.addSubview(button)
+    // The zones a Library item can be played in, from its ⋯ menu: every zone
+    // not set to Never, the one a click plays in first, then by name.
+    private var libraryZoneChoices: [RoonZoneSnapshot] {
+        let target = controlledZone?.identifier
+        var seen = Set<String>()
+        return availableZones
+            .filter { zone in
+                guard let identifier = zone.identifier, zone.zoneID != nil,
+                      zoneVisibility.rule(for: identifier) != .never else { return false }
+                return seen.insert(identifier).inserted
+            }
+            .sorted { first, second in
+                if (first.identifier == target) != (second.identifier == target) { return first.identifier == target }
+                return first.name.localizedStandardCompare(second.name) == .orderedAscending
+            }
+    }
+
+    private func showLibraryZoneMenu(for row: PlaylistMenuButton) {
+        guard !isStartingPlayback else { return }
+        let isArtist = row.searchResult?.section == "Artists"
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let heading = NSMenuItem(title: isArtist ? "Shuffle In" : "Play In", action: nil, keyEquivalent: "")
+        heading.isEnabled = false
+        menu.addItem(heading)
+        let zones = libraryZoneChoices
+        if zones.isEmpty {
+            let none = NSMenuItem(title: "No zones available", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            menu.addItem(none)
         }
-        return row
+        let target = controlledZone?.identifier
+        for zone in zones {
+            guard let identifier = zone.identifier else { continue }
+            let item = NSMenuItem(title: zone.name, action: #selector(libraryZoneChosen(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = LibraryZoneChoice(row: row, zoneIdentifier: identifier)
+            item.indentationLevel = 1
+            // Where a plain click plays, and what is playing now.
+            if identifier == target { item.state = .on }
+            if zone.isPlayingOrLoading {
+                // A dim note rather than an icon, so the names stay in line.
+                let title = NSMutableAttributedString(string: zone.name, attributes: [.font: NSFont.menuFont(ofSize: 0)])
+                title.append(NSAttributedString(string: "  Playing", attributes: [
+                    .font: NSFont.menuFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor,
+                ]))
+                item.attributedTitle = title
+            }
+            item.setAccessibilityLabel("\(isArtist ? "Shuffle" : "Play") \(row.playlistTitle) in \(zone.name)")
+            menu.addItem(item)
+        }
+        row.isHighlighted = true
+        menu.popUp(positioning: nil, at: NSPoint(x: row.moreRect.minX, y: row.isFlipped ? row.moreRect.maxY : row.moreRect.minY),
+                   in: row)
+        row.isHighlighted = false
+    }
+
+    @objc private func libraryZoneChosen(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? LibraryZoneChoice else { return }
+        startCompactPlaylist(choice.playlistTitle, result: choice.searchResult, on: choice.zoneIdentifier,
+                             sender: choice.row)
     }
 
     private func loadCompactPlaylists() {
@@ -3354,10 +3898,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         }
     }
 
-    private var selectsFirstZoneAfterRebuild = false
-
     // The rows you can reach with the arrow keys, top to bottom and left to right:
-    // playlists, and the zone buttons of a playlist waiting for a zone choice.
+    // playlists and search results.
     private var keyboardPlaylistItems: [FooterMenuButton] {
         guard let documentView = compactPlaylistScrollView?.documentView else { return [] }
         var items: [FooterMenuButton] = []
@@ -3395,6 +3937,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
 
     // The arrow keys move the highlight through the list, as in a menu, and
     // Return plays the highlighted playlist (the first one if none is highlighted).
+    // Option-Return opens its ⋯ menu of zones instead.
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         // Escape clears the search first (the field's own behaviour), then closes the menu.
         if selector == #selector(NSResponder.cancelOperation(_:)) {
@@ -3414,8 +3957,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             return true
         case #selector(NSResponder.insertNewline(_:)):
             let item = items[current ?? 0]
-            selectsFirstZoneAfterRebuild = item is PlaylistMenuButton && choosablePlayingZones.count > 1
             item.performClick(nil)
+            return true
+        case #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
+            guard let row = items[current ?? 0] as? PlaylistMenuButton else { return false }
+            highlightKeyboardItem(row)
+            showLibraryZoneMenu(for: row)
             return true
         default:
             return false
@@ -3427,25 +3974,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         guard !playlistTitle.isEmpty else { return }
         compactPlaylistScrollOffset = sender.enclosingScrollView?.contentView.bounds.origin.y ?? 0
 
-        let activeZones = choosablePlayingZones
-        if activeZones.count > 1 {
-            compactPlaylistZoneChoiceTitle = sender.searchResult?.choiceKey ?? playlistTitle
-            rebuildCompactPopoverContent()
-            return
-        }
-        let identifier = activeZones.first?.identifier ?? controlledZone?.identifier
-        startCompactPlaylist(playlistTitle, result: sender.searchResult, on: identifier, sender: sender)
-    }
-
-    @objc private func compactPlaylistZoneClicked(_ sender: PlaylistZoneButton) {
-        startCompactPlaylist(sender.playlistTitle, result: sender.searchResult, on: sender.zoneIdentifier, sender: sender)
+        // The zone the menu controls: the one that last started playing, or
+        // the fallback zone. The ⋯ menu picks another.
+        startCompactPlaylist(playlistTitle, result: sender.searchResult, on: controlledZone?.identifier, sender: sender)
     }
 
     private func startCompactPlaylist(_ playlistTitle: String, result: LibrarySearchResult?,
-                                      on zoneIdentifier: String?, sender: FooterMenuButton) {
+                                      on zoneIdentifier: String?, sender: FooterMenuButton?) {
         guard !isStartingPlayback else { return }
         isStartingPlayback = true
-        sender.isBusy = true
+        sender?.isBusy = true
 
         let encodedTitle = encodedURLComponent(playlistTitle)
         var path = "/play-playlist/\(encodedTitle)"
@@ -3467,12 +4005,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 response = await daemonRequest(path, method: "POST", timeout: 15)
             }
             self.isStartingPlayback = false
-            sender.isBusy = false
-            // Rebuild only to close the zone choice; otherwise the row stays as it is.
-            if self.compactPlaylistZoneChoiceTitle != nil {
-                self.compactPlaylistZoneChoiceTitle = nil
-                self.rebuildCompactPopoverContent()
-            }
+            sender?.isBusy = false
             if response?["error"] != nil || response == nil {
                 NSSound.beep()
                 return
@@ -3487,8 +4020,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         let activeZones = choosablePlayingZones
         if activeZones.count > 1 {
             isCompactRandomAlbumZoneChoiceVisible = true
-            compactPlaylistZoneChoiceTitle = nil
-            rebuildCompactPopoverContent()
+                rebuildCompactPopoverContent()
             return
         }
         let identifier = activeZones.first?.identifier ?? controlledZone?.identifier
@@ -3580,18 +4112,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
 
     // The chosen zone, or else the first playing zone in the menu, or its first zone.
     // The zones the mini player swipes through: the menu's, in its order,
-    // then the rest by name. Zones hidden from the menu are left out.
+    // then with Settings → Mini player → All zones the rest by name. Zones
+    // set to Never or hidden until they play are left out.
     private func miniPlayerZones() -> [RoonZoneSnapshot] {
-        var zones = displayedCompactZones()
-        let others = availableZones
-            .filter { zone in
-                guard let identifier = zone.identifier else { return false }
-                return !hiddenCompactZoneIDs.contains(identifier)
-                    && !zones.contains(where: { $0.identifier == identifier })
-            }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        zones.append(contentsOf: others)
-        return zones
+        zoneVisibility.miniPlayerZones(menuZones: displayedCompactZones(), available: availableZones,
+                                       showsAll: miniPlayerShowsAllZones)
     }
 
     // The zone last swiped to, or until then the first one playing.
@@ -3657,6 +4182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     private func updateMiniPlayer() {
         guard let miniPlayer, miniPlayer.isVisible else { return }
         var state = MiniPlayerState()
+        state.showsSkip = showSkipControls
         state.choices = miniPlayerZones().compactMap { zone in
             zone.identifier.map {
                 MiniPlayerZoneChoice(id: $0, name: zone.name, track: zone.track, artist: zone.artist,
@@ -3805,8 +4331,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         refreshNowPlayingIfNeeded()
     }
 
+    // The controls in order, their positions, the volume's and the menu width.
+    private func compactZoneLayout(_ zone: RoonZoneSnapshot, display: CompactZoneDisplay) -> [CGFloat] {
+        zoneControls(zone).enumerated().flatMap { slot, control in
+            [CGFloat(control.action.rawValue), display.controlCenter(slot)]
+        } + [display.volumeCenter, display.transferCenter, compactMenuWidth]
+    }
+
     private func updateCompactZoneViews(with zones: [RoonZoneSnapshot]) {
-        compactPanelContentView?.zones = zones.map(compactZoneDisplay)
+        let displays = zones.map(compactZoneDisplay)
+        let moved = zip(zones, displays).contains { zone, display in
+            guard let identifier = zone.identifier else { return false }
+            return compactZoneLayouts[identifier] != compactZoneLayout(zone, display: display)
+        }
+        if moved {
+            rebuildCompactPopoverContent()
+            return
+        }
+        compactPanelContentView?.zones = displays
         for zone in zones {
             guard let identifier = zone.identifier else { continue }
             let controls = zoneControls(zone)
@@ -3821,6 +4363,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 button.image = compactControlImage(for: mute)
                 button.toolTip = "\(mute.title) \(zone.name)"
                 button.setAccessibilityLabel(button.toolTip)
+            }
+            for control in controls where control.action == .previous || control.action == .next {
+                compactZoneSkipButtons[identifier]?[control.action]?.setControlEnabled(control.enabled)
             }
         }
     }
@@ -3839,6 +4384,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         case .volumeDown: actionPath = "down"
         case .mute: actionPath = "mute"
         case .volumeUp: actionPath = "up"
+        case .previous: actionPath = "previous"
+        case .next: actionPath = "next"
         }
         let identifier = encodedURLComponent(sender.zoneIdentifier)
         Task { @MainActor in

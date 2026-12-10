@@ -14,8 +14,9 @@ app="$stage/Volume for Roon.app"
 contents="$app/Contents"
 resources="$contents/Resources"
 service="$resources/daemon"
-mkdir -p "$contents/MacOS" "$contents/Helpers" "$service/node_modules"
+mkdir -p "$contents/MacOS" "$contents/Helpers" "$contents/Frameworks" "$service/node_modules"
 echo "Build directory $work"
+sparkle=$(bash packaging/sparkle.sh)
 
 npm --prefix daemon ci --ignore-scripts
 bash check.sh
@@ -48,16 +49,27 @@ runtime() {
     echo "$digest  $archive" | shasum -a 256 -c -
     tar -xzf "$archive" -C "$work" "$name/bin/node" "$name/LICENSE"
     cp "$work/$name/LICENSE" "$resources/Node-LICENSE.txt"
-    swiftc -O -parse-as-library -target "$target" app/*.swift -o "$work/app-$arch"
+    swiftc -O -parse-as-library -target "$target" app/*.swift -o "$work/app-$arch" \
+        -F "$sparkle" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks
 }
 runtime arm64 fceeebf57c1f4f18aa6aa92114e60e3a55fa8a31210fffac52a2886b24a957c6 arm64-apple-macos13.5
 runtime x64 fea7684ed898b204119a840a8283e7062eb61c5a185c1965996d2ebfc36ef666 x86_64-apple-macos13.5
 lipo -create "$work"/node-*/bin/node -output "$contents/Helpers/node"
 lipo -create "$work"/app-{arm64,x64} -output "$contents/MacOS/RoonVolume"
+# Sparkle checks for and installs updates. Its XPC services are only for
+# sandboxed apps, so they are left out.
+framework="$contents/Frameworks/Sparkle.framework"
+ditto "$sparkle/Sparkle.framework" "$framework"
+rm -rf "$framework/Versions/B/XPCServices" "$framework/XPCServices"
+cp "$sparkle/LICENSE" "$resources/Sparkle-LICENSE.txt"
 
 sign=(codesign --force --options runtime --sign "$identity")
 if [[ "$identity" != "-" ]]; then sign+=(--timestamp); fi
 "${sign[@]}" --identifier com.lawrencebrown.RoonVolume.node "$contents/Helpers/node"
+# Sign Sparkle from the inside out, then the app around it.
+"${sign[@]}" "$framework/Versions/B/Autoupdate"
+"${sign[@]}" "$framework/Versions/B/Updater.app"
+"${sign[@]}" "$framework"
 "${sign[@]}" "$app"
 codesign --verify --deep --strict "$app"
 "$contents/Helpers/node" --jitless packaging/check-helper.cjs "$service"

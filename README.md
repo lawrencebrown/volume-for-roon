@@ -14,7 +14,7 @@ Volume for Roon is an independent app and is not affiliated with or endorsed by 
 2. Open the app. A setup window finds Roon, asks you to enable the extension in Roon (**Settings → Extensions**) and to choose a zone. Allow local network access when macOS asks.
 3. Click **R** in the menu bar. Turn on **Open at login** in Settings if you want it to start when you sign in.
 
-To update, replace the old app. Your Roon pairing and settings are kept.
+From version 1.7.0 the app offers new versions itself: a dot appears on **R** and the menu shows **Update available**. Choose **View Update…** to read what's new and install it. Your Roon pairing and settings are kept. For 1.6.0 and earlier, download the new version and replace the old app.
 
 If the app can't find Roon, check that Roon Server is running on the same network. Then open **System Settings → Privacy & Security → Local Network**, turn on **Volume for Roon**, and quit and reopen the app. macOS applies this setting only when an app starts.
 
@@ -24,14 +24,15 @@ If you can't see **R**, the menu bar may be full, or an app such as Ice or Barte
 
 - **Volume:** − and + change the volume by the step set in Settings. The speaker mutes.
 - **Move the music:** click the arrows beside the controls to list the zones, then choose one. If that zone is playing, choose it again to confirm. Moving the music can replace that zone's queue.
-- **Library…** lists your playlists. Type to search your artists, albums and tracks. The arrow keys move through the results, Return plays, and Escape clears the search, then closes the menu.
+- **Library…** lists your playlists. Type to search your artists, albums and tracks. The arrow keys move through the results, Return plays, and Escape clears the search, then closes the menu. A click plays in the zone you're controlling; hover a row and click **⋯** to choose another zone.
 - **Random Album…** plays an album picked at random from your library.
-- **Hide a zone:** click a zone's artwork when it hasn't played for a while.
-- **Settings:** the zone used when nothing is playing, the volume step, whether to show the volume number and mute button, whether search includes your streaming services, open at login, the setup guide, Check Connection, Copy Diagnostics, Restart and Quit.
+- **Choose which zones show:** right-click a zone to hide it until it plays, or to show it always, only when playing, or never. Settings → Zones to Show has the same choices.
+- **Hide quiet zones:** after a zone stops, a Hide button appears over its artwork. In Settings you choose how soon, and whether quiet zones hide on their own.
+- **Settings:** the zone used when nothing is playing, the volume step, whether to show the volume number, mute button and previous and next, which zones show, whether search includes your streaming services, open at login, update checks, the setup guide, Check Connection, Copy Diagnostics, Restart and Quit.
 
 ## Privacy
 
-Volume for Roon has no analytics and makes no internet connections of its own. It talks only to your Roon Server on your local network. Searches are run by Roon; with **Include streaming services** on, Roon also sends them to your streaming services.
+Volume for Roon has no analytics. It talks to your Roon Server on your local network, and once a day it checks GitHub for a new version. The check sends no personal data; GitHub sees your IP address and the app's version, as with any download. Turn it off in **Settings → Updates**. Searches are run by Roon; with **Include streaming services** on, Roon also sends them to your streaming services.
 
 The app keeps settings, pairing data and recent track information in `~/Library/Application Support/RoonVolume`, and a log in `~/Library/Logs/roon-volume.log`. Copy Diagnostics may include device and zone names; check it before you share it.
 

@@ -40,11 +40,26 @@ Create the profile once. Omit NOTARY_PROFILE for a review image without notariza
 
 For a version change, update the app plist, Xcode project settings, project.yml and both npm manifests. The service reads its version from package.json.
 
+## Updates
+
+The app uses [Sparkle](https://sparkle-project.org) to offer new versions. `packaging/sparkle.sh` downloads the pinned release and checks its SHA-256; the release script embeds the framework without its XPC services, which are only for sandboxed apps, and signs it before the app.
+
+Updates are signed with an EdDSA key kept in the login Keychain under the account `volume-for-roon`. Its public half is `SUPublicEDKey` in `app/Info.plist`. Keep a backup of the private key (`generate_keys --account volume-for-roon -x <file>` from Sparkle's `bin` folder, then store the file somewhere safe and delete it): without it, installed copies can't accept another update.
+
+The app reads its feed from `releases/latest/download/appcast.xml`, so each GitHub release carries its own feed. After notarizing:
+
+```sh
+bash packaging/make-appcast.sh dist/VolumeForRoon-1.7.0.dmg release-notes.md
+```
+
+Upload `dist/appcast.xml` to the release with the disk image. The script signs the image and the feed; the app refuses a feed or image that doesn't match the key. A scheduled check never opens a window: a dot appears on the menu bar icon and the menu offers **View Update…**.
+
 ## Runtime files
 
 - `app/RoonVolume.swift` contains the menu, Settings, local service client and process management.
 - `app/RoonModels.swift` contains the status and transfer models.
-- `app/SetupGuide.swift` contains the first-run setup window and the menu's setup and problem notices.
+- `app/SetupGuide.swift` contains the first-run setup window and the menu's setup, problem and update notices.
+- `app/Updates.swift` starts Sparkle and holds a found update for the menu instead of opening a window.
 - `app/JourneySimulator.swift` simulates Roon for the setup journey. Open the app with `--simulate` to try it, or `--simulate-export <folder>` to save a picture of each step. It never contacts the real service.
 - `daemon/daemon.js` connects to Roon and serves the local API. Keep its original extension ID (`com.lawrencebrown.kef-volume`, from the project's earlier name) for existing pairings.
 - `packaging/check-helper.cjs` tests the packaged runtime with temporary data, a temporary port and simulated discovery.

@@ -14,9 +14,9 @@
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleVersion</key>
-  <string>160</string>
+  <string>170</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.6.0</string>
+  <string>1.7.0</string>
   <key>LSUIElement</key>
   <true/>
   <key>NSHighResolutionCapable</key>
@@ -26,6 +26,18 @@
   <key>NSLocalNetworkUsageDescription</key>
   <string>Volume for Roon connects to Roon on your local network to show and control playback.</string>
   <key>LSMinimumSystemVersion</key>
-	<string>13.5</string>
+  <string>13.5</string>
+  <key>SUFeedURL</key>
+  <string>https://github.com/lawrencebrown/volume-for-roon/releases/latest/download/appcast.xml</string>
+  <key>SUPublicEDKey</key>
+  <string>cLFZw3BgMylQdVh1K0t34SC67qn/An4oFqxIeBcOaLk=</string>
+  <key>SURequireSignedFeed</key>
+  <true/>
+  <key>SUVerifyUpdateBeforeExtraction</key>
+  <true/>
+  <key>SUEnableAutomaticChecks</key>
+  <true/>
+  <key>SUEnableSystemProfiling</key>
+  <false/>
 </dict>
 </plist>

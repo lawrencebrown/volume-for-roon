@@ -29,6 +29,8 @@ struct MiniPlayerState: Equatable {
     var isMuted = false
     var canPrevious = false
     var canNext = false
+    // Settings → Show previous and next.
+    var showsSkip = true
     var choices: [MiniPlayerZoneChoice] = []
 }
 
@@ -937,7 +939,7 @@ private struct MiniPlayerView: View {
         if extent != queueExtent { queueExtent = extent }
     }
 
-    // As in the menu: rounded corners, or a music note without a box.
+    // As in the menu: rounded corners, or a plain tile when there is no picture.
     // Fills the frame it is given, which the window keeps square.
     private func artwork(width: CGFloat, height: CGFloat, cornerRadius: CGFloat) -> some View {
         let choices = model.state.choices
@@ -975,7 +977,7 @@ private struct MiniPlayerView: View {
         .accessibilityHidden(true)
     }
 
-    // One zone's picture, filling the square; a music note when there is none.
+    // One zone's picture, filling the square; a plain tile when there is none.
     private func artworkPage(_ image: NSImage?, width: CGFloat, height: CGFloat) -> some View {
         Group {
             if let image {
@@ -983,9 +985,8 @@ private struct MiniPlayerView: View {
                     .resizable()
                     .aspectRatio(contentMode: .fill)
             } else {
-                Image(systemName: "music.note")
-                    .font(.system(size: max(22, min(width, height) / 4)))
-                    .opacity(0.65)
+                // A plain tile a shade off the window, like a picture still loading.
+                Color.primary.opacity(0.08)
             }
         }
         .frame(width: width, height: height)
@@ -1012,10 +1013,14 @@ private struct MiniPlayerView: View {
                 control(.mute, state.isMuted ? Self.mutedImage : bundledTemplateImage("compact-speaker"),
                         state.isMuted ? "Unmute" : "Mute", enabled: true, onArtwork: onArtwork)
             }
-            control(.previous, Self.symbol("backward.fill"), "Previous Track", enabled: state.canPrevious, onArtwork: onArtwork)
+            if state.showsSkip {
+                control(.previous, Self.symbol("backward.fill"), "Previous Track", enabled: state.canPrevious, onArtwork: onArtwork)
+            }
             control(.playpause, bundledTemplateImage(state.isPlaying ? "compact-pause" : "compact-play"),
                     state.isPlaying ? "Pause" : "Play", enabled: !state.zoneID.isEmpty, onArtwork: onArtwork)
-            control(.next, Self.symbol("forward.fill"), "Next Track", enabled: state.canNext, onArtwork: onArtwork)
+            if state.showsSkip {
+                control(.next, Self.symbol("forward.fill"), "Next Track", enabled: state.canNext, onArtwork: onArtwork)
+            }
             TransferMenuButton(state: state, onArtwork: onArtwork, onTransfer: model.onTransfer)
                 .frame(width: 18, height: 18)
         }
