@@ -28,6 +28,7 @@ swiftc \
   "$DIR/app/RoonModels.swift" \
   "$DIR/app/VolumeDisplay.swift" \
   "$DIR/app/Updates.swift" \
+  "$DIR/app/Shortcuts.swift" \
   -parse-as-library \
   -warnings-as-errors \
   -o "$BUILD_DIR/RoonVolume" \

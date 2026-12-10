@@ -25,10 +25,11 @@ If you can't see **R**, the menu bar may be full, or an app such as Ice or Barte
 - **Volume:** − and + change the volume by the step set in Settings. The speaker mutes.
 - **Move the music:** click the arrows beside the controls to list the zones, then choose one. If that zone is playing, choose it again to confirm. Moving the music can replace that zone's queue.
 - **Library…** lists your playlists. Type to search your artists, albums and tracks. The arrow keys move through the results, Return plays, and Escape clears the search, then closes the menu. A click plays in the zone you're controlling; hover a row and click **⋯** to choose another zone.
-- **Random Album…** plays an album picked at random from your library.
+- **Random Album…** plays an album picked at random from your library. With more than one zone, it lists them so you can choose where.
+- **Keyboard shortcuts:** set shortcuts in Settings for play or pause, previous, next, volume and mute. They work in any app, on the zone where music last started, or else your default zone. After a shortcut pauses a zone, pressing it again resumes that zone.
 - **Choose which zones show:** right-click a zone to hide it until it plays, or to show it always, only when playing, or never. Settings → Zones to Show has the same choices.
 - **Hide quiet zones:** after a zone stops, a Hide button appears over its artwork. In Settings you choose how soon, and whether quiet zones hide on their own.
-- **Settings:** the zone used when nothing is playing, the volume step, whether to show the volume number, mute button and previous and next, which zones show, whether search includes your streaming services, open at login, update checks, the setup guide, Check Connection, Copy Diagnostics, Restart and Quit.
+- **Settings:** the zone used when nothing is playing, the volume step, whether to show the volume number, mute button, previous and next, and Random Album, which zones show, whether the mini player shows on every desktop, keyboard shortcuts, whether search includes your streaming services, open at login, update checks, the setup guide, Check Connection, Copy Diagnostics, Restart and Quit.
 
 ## Privacy
 

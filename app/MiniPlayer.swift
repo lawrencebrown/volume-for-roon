@@ -216,7 +216,7 @@ final class MiniPlayerWindowController: NSWindowController, NSWindowDelegate {
         panel.isFloatingPanel = true
         panel.level = .floating
         panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.collectionBehavior = Self.collectionBehavior(onAllDesktops: true)
         panel.isMovableByWindowBackground = true
         panel.backgroundColor = .clear
         panel.isOpaque = false
@@ -577,6 +577,18 @@ final class MiniPlayerWindowController: NSWindowController, NSWindowDelegate {
     }
 
     var isVisible: Bool { window?.isVisible == true }
+
+    // On every desktop, or only the one it was opened on, from Settings.
+    var showsOnAllDesktops = true {
+        didSet {
+            guard showsOnAllDesktops != oldValue, let window else { return }
+            window.collectionBehavior = Self.collectionBehavior(onAllDesktops: showsOnAllDesktops)
+        }
+    }
+
+    private static func collectionBehavior(onAllDesktops: Bool) -> NSWindow.CollectionBehavior {
+        onAllDesktops ? [.canJoinAllSpaces, .fullScreenAuxiliary] : [.managed, .fullScreenAuxiliary]
+    }
 
     func show() {
         guard let window else { return }

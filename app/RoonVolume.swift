@@ -10,7 +10,9 @@ private let showVolumeNumberKey = "ShowVolumeNumberInMenuBar"
 private let showMuteControlKey = "ShowMuteControlInMenuBar"
 // Previous and next, in the menu and the mini player.
 private let showSkipControlsKey = "ShowSkipControls"
+private let showRandomAlbumKey = "ShowRandomAlbum"
 private let miniPlayerShowsAllZonesKey = "MiniPlayerShowsAllZones"
+private let miniPlayerOnAllDesktopsKey = "MiniPlayerOnAllDesktops"
 private let hiddenCompactZoneIDsKey = "HiddenCompactZoneIDs"
 // Each zone's ZoneShowRule, by identifier. Zones left out show while playing.
 private let zoneShowRulesKey = "ZoneShowRules"
@@ -50,7 +52,10 @@ private let compactPlaylistHeaderHeight: CGFloat = 22
 private let compactPlaylistSearchHeight: CGFloat = 38
 private let compactPlaylistAreaHeight: CGFloat = compactPlaylistSearchHeight + compactPlaylistViewportHeight
 private let compactFooterRowHeight: CGFloat = 32
-private let compactFooterHeight: CGFloat = compactFooterRowHeight * 5
+// Open Roon, Mini Player, Library, Random Album (unless turned off) and Settings.
+private func compactFooterHeight(showsRandomAlbum: Bool) -> CGFloat {
+    compactFooterRowHeight * (showsRandomAlbum ? 5 : 4)
+}
 private let compactFooterBottomInset: CGFloat = 1
 
 private let daemonSession: URLSession = {
@@ -831,10 +836,6 @@ final class SearchArtwork {
     }
 }
 
-final class RandomAlbumZoneButton: FooterMenuButton {
-    var zoneIdentifier = ""
-}
-
 // Holds the search field above the playlist rows. It clips its children so
 // they stay inside the list while it opens and closes.
 final class PlaylistAreaView: NSView {
@@ -941,6 +942,11 @@ final class MenuPopoverContainerView: NSView {
     var showsPlaylistList = false {
         didSet { needsDisplay = true }
     }
+    var showsRandomAlbum = true {
+        didSet { needsDisplay = true }
+    }
+    // Height of Random Album's zone list, between it and Settings.
+    var randomAlbumListExtra: CGFloat = 0
     var onHideZone: ((String) -> Void)?
     // A right-click or Control-click on a zone's row: its options menu.
     var onZoneMenu: ((String, NSEvent, NSView) -> Void)?
@@ -1346,18 +1352,21 @@ final class MenuPopoverContainerView: NSView {
 
     private func drawFooterDividers() {
         let playlistHeight = showsPlaylistList ? playlistExtra : 0
-        let footerHeight = compactFooterHeight + compactFooterBottomInset + playlistHeight
+        let list = randomAlbumListExtra
+        let footerHeight = compactFooterHeight(showsRandomAlbum: showsRandomAlbum) + compactFooterBottomInset
+            + playlistHeight + list
         NSColor.separatorColor.setFill()
         if !zones.isEmpty || topInset > 0 {
             NSRect(x: 14, y: footerHeight, width: max(0, bounds.width - 28), height: 1).fill()
         }
 
+        let random: CGFloat = showsRandomAlbum ? 1 : 0
         let rowBoundaries: [CGFloat] = [
             compactFooterBottomInset + compactFooterRowHeight,
-            compactFooterBottomInset + compactFooterRowHeight * 2,
-            compactFooterBottomInset + compactFooterRowHeight * 2 + playlistHeight,
-            compactFooterBottomInset + compactFooterRowHeight * 3 + playlistHeight,
-            compactFooterBottomInset + compactFooterRowHeight * 4 + playlistHeight,
+            compactFooterBottomInset + compactFooterRowHeight * (1 + random) + list,
+            compactFooterBottomInset + compactFooterRowHeight * (1 + random) + list + playlistHeight,
+            compactFooterBottomInset + compactFooterRowHeight * (2 + random) + list + playlistHeight,
+            compactFooterBottomInset + compactFooterRowHeight * (3 + random) + list + playlistHeight,
         ]
         for y in Set(rowBoundaries).sorted() {
             NSRect(x: 14, y: y, width: max(0, bounds.width - 28), height: 1).fill()
@@ -1559,6 +1568,26 @@ private struct RoonSettingsView: View {
                     Toggle("Show mute button", isOn: $controller.showMuteControl)
                     Toggle(isOn: $controller.showSkipControls) {
                         SettingLabel("Show previous and next", detail: "Also in the mini player.")
+                    }
+                    Toggle("Show Random Album", isOn: $controller.showRandomAlbum)
+                }
+
+                Section {
+                    ForEach(ShortcutAction.allCases) { action in
+                        LabeledContent(action.title) {
+                            ShortcutRecorder(action: action, settings: controller.shortcuts)
+                        }
+                    }
+                } header: {
+                    Text("Keyboard Shortcuts")
+                } footer: {
+                    SettingFooter("Work in any app, on the zone the menu bar controls: where music last started, or else your default zone. Use ⌘, ⌥ or ⌃ with a key, or a function key.")
+                }
+                .onDisappear { controller.shortcuts.stopRecording() }
+
+                Section("Mini Player") {
+                    Toggle(isOn: $controller.miniPlayerOnAllDesktops) {
+                        SettingLabel("Show on all desktops", detail: "Off keeps it on the desktop where you opened it.")
                     }
                 }
 
@@ -1792,6 +1821,13 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
     }
     @Published var showSkipControls = userDefaultBool(showSkipControlsKey, default: true) {
         didSet { saveAppearance(showSkipControls, key: showSkipControlsKey, previous: oldValue) }
+    }
+    @Published var showRandomAlbum = userDefaultBool(showRandomAlbumKey, default: true) {
+        didSet { saveAppearance(showRandomAlbum, key: showRandomAlbumKey, previous: oldValue) }
+    }
+    let shortcuts = ShortcutSettings()
+    @Published var miniPlayerOnAllDesktops = userDefaultBool(miniPlayerOnAllDesktopsKey, default: true) {
+        didSet { saveAppearance(miniPlayerOnAllDesktops, key: miniPlayerOnAllDesktopsKey, previous: oldValue) }
     }
     @Published var miniPlayerShowsAllZones = userDefaultBool(miniPlayerShowsAllZonesKey, default: false) {
         didSet { saveAppearance(miniPlayerShowsAllZones, key: miniPlayerShowsAllZonesKey, previous: oldValue) }
@@ -2162,6 +2198,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     var isLoadingCompactPlaylists = false
     var compactPlaylistLoadFailed = false
     var isCompactPlaylistListExpanded = false
+    // Random Album's zone list, open below it like the transfer list.
+    var isRandomAlbumListExpanded = false
     private var isStartingPlayback = false
     var compactPlaylistScrollOffset: CGFloat = 0
     var compactPlaylistQuery = ""
@@ -2171,7 +2209,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     private var librarySearchFailed = false
     private var librarySearchTask: Task<Void, Never>?
     private weak var compactPlaylistScrollView: PlaylistScrollView?
-    var isCompactRandomAlbumZoneChoiceVisible = false
     var zoneVisibility = storedZoneVisibility()
     var hoverHideDelay = storedHoverHideDelay()
     var hiddenCompactZoneIDs: Set<String> {
@@ -2189,7 +2226,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     var showVolumeNumber = userDefaultBool(showVolumeNumberKey, default: true)
     var showMuteControl = userDefaultBool(showMuteControlKey, default: true)
     var showSkipControls = userDefaultBool(showSkipControlsKey, default: true)
+    var showRandomAlbum = userDefaultBool(showRandomAlbumKey, default: true)
     var miniPlayerShowsAllZones = userDefaultBool(miniPlayerShowsAllZonesKey, default: false)
+    var miniPlayerOnAllDesktops = userDefaultBool(miniPlayerOnAllDesktopsKey, default: true)
     var pollTimer: Timer?
     var logTrimTimer: Timer?
     var isPolling = false
@@ -2251,6 +2290,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 self.applyMenuNotice(self.roonMenuNotice)
             }
             AppUpdater.shared.start()
+            HotKeyCenter.shared.onAction = { [weak self] action in self?.performShortcut(action) }
+            HotKeyCenter.shared.reload()
         }
 
         makeMenuBarImage()
@@ -2797,7 +2838,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         showVolumeNumber = userDefaultBool(showVolumeNumberKey, default: true)
         showMuteControl = userDefaultBool(showMuteControlKey, default: true)
         showSkipControls = userDefaultBool(showSkipControlsKey, default: true)
+        showRandomAlbum = userDefaultBool(showRandomAlbumKey, default: true)
         miniPlayerShowsAllZones = userDefaultBool(miniPlayerShowsAllZonesKey, default: false)
+        miniPlayerOnAllDesktops = userDefaultBool(miniPlayerOnAllDesktopsKey, default: true)
+        miniPlayer?.showsOnAllDesktops = miniPlayerOnAllDesktops
         clearCompactViewReferences()
         refreshNowPlayingIfNeeded()
         updateMiniPlayer()
@@ -2826,10 +2870,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         isSystemPanelVisible = true
         panelScreen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
         isCompactPlaylistListExpanded = false
+        isRandomAlbumListExpanded = false
         compactPlaylistScrollOffset = 0
         compactPlaylistQuery = ""
         resetLibrarySearch()
-        isCompactRandomAlbumZoneChoiceVisible = false
         installKeyboardMonitor()
         // The menu was built when it last closed; catch up with what changed since.
         updateCompactPopoverVolume()
@@ -2974,7 +3018,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     }
 
     // The menu's rows from top to bottom: the output list when it is open, then
-    // Open Roon, Library..., Random Album... (or its zone buttons) and Settings...
+    // Open Roon, Library..., Random Album... (and its zones when open) and Settings...
     private var panelKeyboardRows: [FooterMenuButton] {
         guard let container = compactPanelContentView else { return [] }
         var rows: [FooterMenuButton] = []
@@ -3082,6 +3126,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         isCompactPlaylistListExpanded ? compactPlaylistAreaHeight : 0
     }
 
+    // Six rows at most; more scroll, as in the transfer list.
+    fileprivate var randomAlbumListHeight: CGFloat {
+        guard showRandomAlbum, isRandomAlbumListExpanded else { return 0 }
+        return CGFloat(min(6, libraryZoneChoices.count)) * 32 + 4
+    }
+
     // 300 points, or wider when a zone's controls need it: previous and next
     // with the volume number take the row past 300. Widths come from the
     // reserved volume slot, so the menu does not change width as volume moves.
@@ -3101,7 +3151,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         let sectionHeight: CGFloat = 72
         let separatorHeight = CGFloat(max(0, count - 1)) * 21
         let playlistHeight = playlistAreaHeight
-        let footerHeight = compactFooterHeight + compactFooterBottomInset + playlistHeight
+        let footerHeight = compactFooterHeight(showsRandomAlbum: showRandomAlbum) + compactFooterBottomInset + playlistHeight
+            + randomAlbumListHeight
         let zonePadding: CGFloat = count > 0 ? 32 : 0
         return NSSize(
             width: compactMenuWidth,
@@ -3372,6 +3423,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         let zones = displayedCompactZones()
         compactDisplayedZoneIDs = Set(zones.compactMap(\.identifier))
         container.showsPlaylistList = isCompactPlaylistListExpanded
+        container.showsRandomAlbum = showRandomAlbum
+        container.randomAlbumListExtra = randomAlbumListHeight
         container.playlistExtra = playlistAreaHeight
         container.expandedIndex = zones.firstIndex { $0.identifier == transferSource && transferSource != nil }
         container.extraHeight = transferHeight
@@ -3438,10 +3491,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         }
 
         let playlistHeight = playlistAreaHeight
+        // Rows above Settings move down one when Random Album is turned off.
+        let random: CGFloat = showRandomAlbum ? 1 : 0
+        let randomList = randomAlbumListHeight
         let openRoonButton = FooterMenuButton(
             frame: NSRect(
                 x: 0,
-                y: compactFooterBottomInset + compactFooterRowHeight * 4 + playlistHeight,
+                y: compactFooterBottomInset + compactFooterRowHeight * (3 + random) + randomList + playlistHeight,
                 width: container.bounds.width,
                 height: compactFooterRowHeight
             )
@@ -3455,7 +3511,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         let miniPlayerButton = FooterMenuButton(
             frame: NSRect(
                 x: 0,
-                y: compactFooterBottomInset + compactFooterRowHeight * 3 + playlistHeight,
+                y: compactFooterBottomInset + compactFooterRowHeight * (2 + random) + randomList + playlistHeight,
                 width: container.bounds.width,
                 height: compactFooterRowHeight
             )
@@ -3470,7 +3526,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         let playlistsButton = FooterMenuButton(
             frame: NSRect(
                 x: 0,
-                y: compactFooterBottomInset + compactFooterRowHeight * 2 + playlistHeight,
+                y: compactFooterBottomInset + compactFooterRowHeight * (1 + random) + randomList + playlistHeight,
                 width: container.bounds.width,
                 height: compactFooterRowHeight
             )
@@ -3484,19 +3540,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
 
         if isCompactPlaylistListExpanded {
             let area = makePlaylistArea(width: container.bounds.width)
-            area.frame.origin.y = compactFooterBottomInset + compactFooterRowHeight * 2
+            area.frame.origin.y = compactFooterBottomInset + compactFooterRowHeight * (1 + random) + randomList
             container.addSubview(area)
             container.playlistArea = area
             area.scrollView?.updateFadeVisibility()
         }
 
-        if isCompactRandomAlbumZoneChoiceVisible, choosablePlayingZones.count > 1 {
-            container.addSubview(makeRandomAlbumZoneChoiceRow(width: container.bounds.width))
-        } else {
+        if showRandomAlbum {
+            if randomList > 0 {
+                container.addSubview(makeRandomAlbumZoneList(
+                    frame: NSRect(x: 0, y: compactFooterBottomInset + compactFooterRowHeight,
+                                  width: container.bounds.width, height: randomList)
+                ))
+            }
             let randomAlbumButton = FooterMenuButton(
                 frame: NSRect(
                     x: 0,
-                    y: compactFooterBottomInset + compactFooterRowHeight,
+                    y: compactFooterBottomInset + compactFooterRowHeight + randomList,
                     width: container.bounds.width,
                     height: compactFooterRowHeight
                 )
@@ -3504,7 +3564,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             randomAlbumButton.title = "Random Album..."
             randomAlbumButton.target = self
             randomAlbumButton.action = #selector(compactRandomAlbumClicked(_:))
-            randomAlbumButton.setAccessibilityLabel("Play a Random Album")
+            randomAlbumButton.setAccessibilityLabel(isRandomAlbumListExpanded ? "Close Random Album zones" : "Play a Random Album")
             randomAlbumButton.isEnabled = isRoonReady
             container.addSubview(randomAlbumButton)
         }
@@ -3538,7 +3598,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         compactPlaylistScrollOffset = 0
         compactPlaylistQuery = ""
         resetLibrarySearch()
-        isCompactRandomAlbumZoneChoiceVisible = false
         if isCompactPlaylistListExpanded, compactPlaylists.isEmpty {
             isLoadingCompactPlaylists = true
             compactPlaylistLoadFailed = false
@@ -3547,50 +3606,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         if isCompactPlaylistListExpanded {
             loadCompactPlaylists()
         }
-    }
-
-    private var choosablePlayingZones: [RoonZoneSnapshot] {
-        playingZones.filter { $0.identifier != nil }
-    }
-
-    private func makeRandomAlbumZoneChoiceRow(width: CGFloat) -> NSView {
-        let row = NSView(
-            frame: NSRect(
-                x: 0,
-                y: compactFooterBottomInset + compactFooterRowHeight,
-                width: width,
-                height: compactFooterRowHeight
-            )
-        )
-        let activeZones = choosablePlayingZones
-        let gap: CGFloat = 5
-        let horizontalInset: CGFloat = 5
-        let columns = CGFloat(max(activeZones.count, 1))
-        let buttonWidth = (width - horizontalInset * 2 - gap * (columns - 1)) / columns
-        for (index, zone) in activeZones.enumerated() {
-            guard let identifier = zone.identifier else { continue }
-            let zoneName = zone.name
-            let button = RandomAlbumZoneButton(
-                frame: NSRect(
-                    x: horizontalInset + CGFloat(index) * (buttonWidth + gap),
-                    y: 0,
-                    width: buttonWidth,
-                    height: compactFooterRowHeight
-                )
-            )
-            button.title = zoneName
-            button.zoneIdentifier = identifier
-            button.textSize = 11
-            button.centersTitle = true
-            button.showsRestingBackground = true
-            button.hoverInsetX = 0
-            button.hoverInsetY = 5
-            button.target = self
-            button.action = #selector(compactRandomAlbumZoneClicked(_:))
-            button.setAccessibilityLabel("Play a Random Album on \(zoneName)")
-            row.addSubview(button)
-        }
-        return row
     }
 
     private func makePlaylistArea(width: CGFloat) -> PlaylistAreaView {
@@ -3615,13 +3630,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         let field = PlaylistSearchField(frame: NSRect(x: 0, y: 0, width: width - 20, height: 28))
         field.font = .systemFont(ofSize: 13)
         field.focusRingType = .none
-        field.placeholderString = "Search Playlists"
+        field.placeholderString = "Search Library"
         field.stringValue = compactPlaylistQuery
         field.sendsSearchStringImmediately = true
         field.delegate = self
         field.target = self
         field.action = #selector(compactPlaylistSearchChanged(_:))
-        field.setAccessibilityLabel("Search Playlists")
+        field.setAccessibilityLabel("Search Library")
         area.addSubview(field)
         area.searchField = field
 
@@ -3828,15 +3843,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             }
     }
 
-    private func showLibraryZoneMenu(for row: PlaylistMenuButton) {
-        guard !isStartingPlayback else { return }
-        let isArtist = row.searchResult?.section == "Artists"
+    // A menu of zones to play in: the zone a plain click uses is ticked, and
+    // zones already playing say so.
+    private func zoneChoiceMenu(
+        heading: String,
+        zones: [RoonZoneSnapshot],
+        makeItem: (RoonZoneSnapshot, String) -> NSMenuItem
+    ) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        let heading = NSMenuItem(title: isArtist ? "Shuffle In" : "Play In", action: nil, keyEquivalent: "")
-        heading.isEnabled = false
-        menu.addItem(heading)
-        let zones = libraryZoneChoices
+        let title = NSMenuItem(title: heading, action: nil, keyEquivalent: "")
+        title.isEnabled = false
+        menu.addItem(title)
         if zones.isEmpty {
             let none = NSMenuItem(title: "No zones available", action: nil, keyEquivalent: "")
             none.isEnabled = false
@@ -3845,11 +3863,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         let target = controlledZone?.identifier
         for zone in zones {
             guard let identifier = zone.identifier else { continue }
-            let item = NSMenuItem(title: zone.name, action: #selector(libraryZoneChosen(_:)), keyEquivalent: "")
+            let item = makeItem(zone, identifier)
             item.target = self
-            item.representedObject = LibraryZoneChoice(row: row, zoneIdentifier: identifier)
             item.indentationLevel = 1
-            // Where a plain click plays, and what is playing now.
             if identifier == target { item.state = .on }
             if zone.isPlayingOrLoading {
                 // A dim note rather than an icon, so the names stay in line.
@@ -3859,8 +3875,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 ]))
                 item.attributedTitle = title
             }
-            item.setAccessibilityLabel("\(isArtist ? "Shuffle" : "Play") \(row.playlistTitle) in \(zone.name)")
             menu.addItem(item)
+        }
+        return menu
+    }
+
+    private func showLibraryZoneMenu(for row: PlaylistMenuButton) {
+        guard !isStartingPlayback else { return }
+        let isArtist = row.searchResult?.section == "Artists"
+        let menu = zoneChoiceMenu(heading: isArtist ? "Shuffle In" : "Play In", zones: libraryZoneChoices) { zone, identifier in
+            let item = NSMenuItem(title: zone.name, action: #selector(libraryZoneChosen(_:)), keyEquivalent: "")
+            item.representedObject = LibraryZoneChoice(row: row, zoneIdentifier: identifier)
+            item.setAccessibilityLabel("\(isArtist ? "Shuffle" : "Play") \(row.playlistTitle) in \(zone.name)")
+            return item
         }
         row.isHighlighted = true
         menu.popUp(positioning: nil, at: NSPoint(x: row.moreRect.minX, y: row.isFlipped ? row.moreRect.maxY : row.moreRect.minY),
@@ -4016,19 +4043,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         }
     }
 
+    // With more than one zone to choose from, opens a list of them below,
+    // like the transfer list; clicking again closes it.
     @objc private func compactRandomAlbumClicked(_ sender: FooterMenuButton) {
-        let activeZones = choosablePlayingZones
-        if activeZones.count > 1 {
-            isCompactRandomAlbumZoneChoiceVisible = true
-                rebuildCompactPopoverContent()
+        guard !isStartingPlayback else { return }
+        let zones = libraryZoneChoices
+        guard zones.count > 1 || isRandomAlbumListExpanded else {
+            startCompactRandomAlbum(on: zones.first?.identifier ?? controlledZone?.identifier, sender: sender)
             return
         }
-        let identifier = activeZones.first?.identifier ?? controlledZone?.identifier
-        startCompactRandomAlbum(on: identifier, sender: sender)
+        isRandomAlbumListExpanded.toggle()
+        rebuildCompactPopoverContent()
     }
 
-    @objc private func compactRandomAlbumZoneClicked(_ sender: RandomAlbumZoneButton) {
-        startCompactRandomAlbum(on: sender.zoneIdentifier, sender: sender)
+    // The zones Random Album can play in, drawn like the transfer list's rows.
+    private func makeRandomAlbumZoneList(frame: NSRect) -> NSView {
+        let zones = libraryZoneChoices
+        let area = NSView(frame: frame)
+        area.wantsLayer = true
+        area.layer?.masksToBounds = true
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 2, width: frame.width, height: frame.height - 4))
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = zones.count > 6
+        scroll.autohidesScrollers = true
+        let list = FlippedPlaylistView(frame: NSRect(x: 0, y: 0, width: frame.width, height: CGFloat(zones.count) * 32))
+        for (index, zone) in zones.enumerated() {
+            guard let identifier = zone.identifier else { continue }
+            let row = OutputMenuButton(frame: NSRect(x: 0, y: CGFloat(index) * 32, width: frame.width, height: 32))
+            row.symbolName = OutputMenuButton.symbol(for: zone.name)
+            row.hoverColor = NSColor.labelColor.withAlphaComponent(0.12)
+            row.hoverInsetY = 1
+            row.title = zone.name + (zone.isPlayingOrLoading ? "  ·  Playing" : "")
+            row.setAccessibilityLabel("Play a Random Album in \(zone.name)")
+            row.identifier = NSUserInterfaceItemIdentifier(identifier)
+            row.target = self
+            row.action = #selector(randomAlbumZoneChosen(_:))
+            row.isEnabled = isRoonReady
+            list.addSubview(row)
+            row.installIcon()
+        }
+        scroll.documentView = list
+        area.addSubview(scroll)
+        return area
+    }
+
+    @objc private func randomAlbumZoneChosen(_ sender: OutputMenuButton) {
+        guard let identifier = sender.identifier?.rawValue else { return }
+        startCompactRandomAlbum(on: identifier, sender: sender)
     }
 
     private func startCompactRandomAlbum(on zoneIdentifier: String?, sender: FooterMenuButton) {
@@ -4045,13 +4106,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             let response = await daemonRequest(path, method: "POST", timeout: 15)
             self.isStartingPlayback = false
             sender.isBusy = false
-            if self.isCompactRandomAlbumZoneChoiceVisible {
-                self.isCompactRandomAlbumZoneChoiceVisible = false
-                self.rebuildCompactPopoverContent()
-            }
             if response?["error"] != nil || response == nil {
                 NSSound.beep()
                 return
+            }
+            if self.isRandomAlbumListExpanded {
+                self.isRandomAlbumListExpanded = false
+                self.rebuildCompactPopoverContent()
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                 self?.pollStatus()
@@ -4095,6 +4156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             controller.model.onPlayQueueItem = { [weak self] zone, item in
                 self?.playMiniPlayerQueueItem(zone: zone, item: item)
             }
+            controller.showsOnAllDesktops = miniPlayerOnAllDesktops
             miniPlayer = controller
         }
         miniPlayer?.show()
@@ -4371,15 +4433,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     }
 
     @objc private func zonePopoverControlClicked(_ sender: ZoneControlButton) {
-        let isPausing = sender.controlAction == .playPause
-            && displayedCompactZones().contains { zone in
-                zone.identifier == sender.zoneIdentifier && zone.isPlayingOrLoading
+        sendZoneControl(sender.controlAction, to: sender.zoneIdentifier)
+    }
+
+    // A keyboard shortcut from Settings, for the zone the menu bar controls:
+    // the zone music last started in while it plays, else the default zone.
+    private func performShortcut(_ action: ShortcutAction) {
+        let target = action == .playPause ? playPauseShortcutTarget() : controlledZone?.identifier
+        guard let target else {
+            NSSound.beep()
+            return
+        }
+        sendZoneControl(action.controlAction, to: target)
+    }
+
+    // The zone a play or pause shortcut last paused, and the zones still
+    // playing then. Pausing hands control to another zone, so without this a
+    // second press would start or pause that zone instead of resuming.
+    private var shortcutPause: (zone: String, othersPlaying: Set<String>)?
+
+    private func playPauseShortcutTarget() -> String? {
+        let controlled = controlledZone
+        if let pause = shortcutPause,
+           let paused = availableZones.first(where: { $0.identifier == pause.zone }), !paused.isPlayingOrLoading {
+            // Resume it, unless music has since started in another zone.
+            let startedElsewhere = controlled?.isPlayingOrLoading == true
+                && !pause.othersPlaying.contains(controlled?.identifier ?? "")
+            if !startedElsewhere {
+                shortcutPause = nil
+                return pause.zone
+            }
+        }
+        shortcutPause = nil
+        guard let controlled, let identifier = controlled.identifier else { return nil }
+        if controlled.isPlayingOrLoading {
+            let others = availableZones.filter(\.isPlayingOrLoading).compactMap(\.identifier).filter { $0 != identifier }
+            shortcutPause = (identifier, Set(others))
+        }
+        return identifier
+    }
+
+    private func sendZoneControl(_ action: ControlAction, to zoneIdentifier: String) {
+        let isPausing = action == .playPause
+            && availableZones.contains { zone in
+                zone.identifier == zoneIdentifier && zone.isPlayingOrLoading
             }
         if isPausing {
-            beginPausingStatus(for: sender.zoneIdentifier)
+            beginPausingStatus(for: zoneIdentifier)
         }
         let actionPath: String
-        switch sender.controlAction {
+        switch action {
         case .playPause: actionPath = "playpause"
         case .volumeDown: actionPath = "down"
         case .mute: actionPath = "mute"
@@ -4387,11 +4490,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         case .previous: actionPath = "previous"
         case .next: actionPath = "next"
         }
-        let identifier = encodedURLComponent(sender.zoneIdentifier)
+        let identifier = encodedURLComponent(zoneIdentifier)
         Task { @MainActor in
             let response = await daemonRequest("/zone/\(identifier)/\(actionPath)", method: "POST")
             if isPausing, response == nil {
-                failPausingStatus(for: sender.zoneIdentifier)
+                failPausingStatus(for: zoneIdentifier)
             }
             refreshSoon()
         }
