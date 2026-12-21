@@ -225,8 +225,12 @@ final class ShortcutSettings: ObservableObject {
         }
     }
 
+    // Called before recording starts, to give Settings the keyboard.
+    var willRecord: (() -> Void)?
+
     func record(_ action: ShortcutAction) {
         stopRecording()
+        willRecord?()
         recording = action
         HotKeyCenter.shared.isPaused = true
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in

@@ -17,6 +17,8 @@ struct RoonZoneSnapshot {
     let track: String
     let artist: String
     let album: String
+    // Roon's text for two-line displays: the artist, or for radio "Artist - Song".
+    let subtitle: String
     let imageKey: String?
     let isDefault: Bool
     let inactiveSeconds: Int
@@ -43,6 +45,7 @@ struct RoonZoneSnapshot {
         track = value["track"] as? String ?? ""
         artist = value["artist"] as? String ?? ""
         album = value["album"] as? String ?? ""
+        subtitle = value["subtitle"] as? String ?? artist
         imageKey = value["image_key"] as? String
         isDefault = value["is_default"] as? Bool ?? false
         inactiveSeconds = (value["inactive_seconds"] as? NSNumber)?.intValue ?? 0

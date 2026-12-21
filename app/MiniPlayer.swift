@@ -23,6 +23,8 @@ struct MiniPlayerState: Equatable {
     var track = "Connecting…"
     var artist = ""
     var album = ""
+    // Under the track when there is no album line. See RoonZoneSnapshot.subtitle.
+    var subtitle = ""
     var volumeText = ""
     var hasVolume = false
     var isPlaying = false
@@ -771,11 +773,14 @@ private struct MiniPlayerView: View {
                 .lineLimit(1)
                 .frame(height: 16)
                 .help(state.track)
-            Text(state.artist.isEmpty ? " " : state.artist)
+            // Two lines of text use Roon's two-line text, three use its
+            // three-line text; they differ for radio.
+            let artist = showsAlbum ? state.artist : state.subtitle
+            Text(artist.isEmpty ? " " : artist)
                 .font(.system(size: 11))
                 .lineLimit(1)
                 .frame(height: 14)
-                .help(state.artist)
+                .help(artist)
             if showsAlbum {
                 Text(state.album.isEmpty ? " " : state.album)
                     .font(.system(size: 11))
@@ -1033,6 +1038,11 @@ private struct MiniPlayerView: View {
             if state.showsSkip {
                 control(.next, Self.symbol("forward.fill"), "Next Track", enabled: state.canNext, onArtwork: onArtwork)
             }
+            // A thin bar sets the transfer arrows apart, as in the menu.
+            Rectangle()
+                .fill(onArtwork ? Color.white.opacity(0.35) : Color(nsColor: .labelColor).opacity(0.18))
+                .frame(width: 1, height: 12)
+                .accessibilityHidden(true)
             TransferMenuButton(state: state, onArtwork: onArtwork, onTransfer: model.onTransfer)
                 .frame(width: 18, height: 18)
         }

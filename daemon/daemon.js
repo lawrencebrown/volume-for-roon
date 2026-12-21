@@ -15,6 +15,7 @@ const { numberOrNull, relativeVolumeChange, volumeOutputs, eachOutput } = requir
 const { plainBrowseText } = require('./lib/browse-text');
 const { searchLibraryIndex } = require('./lib/library-search');
 const { transferredZoneKeys, zoneKey } = require('./lib/zone-transfers');
+const { normalizedNowPlaying, twoLineTextDiffers } = require('./lib/now-playing');
 
 const VERSION = require('./package.json').version;
 
@@ -212,21 +213,11 @@ function zoneSummary(zone) {
     track: nowPlaying?.track || '',
     artist: nowPlaying?.artist || '',
     album: nowPlaying?.album || '',
+    subtitle: nowPlaying?.subtitle || nowPlaying?.artist || '',
     image_key: nowPlaying?.image_key || null,
     is_default: zoneMatchesSettings(zone),
     inactive_seconds: inactiveSince ? Math.max(0, Math.floor((Date.now() - inactiveSince) / 1000)) : 0,
   };
-}
-
-function normalizedNowPlaying(nowPlaying) {
-  if (!nowPlaying) return null;
-  const value = {
-    track: nowPlaying.three_line?.line1 || nowPlaying.two_line?.line1 || '',
-    artist: nowPlaying.three_line?.line2 || nowPlaying.two_line?.line2 || '',
-    album: nowPlaying.three_line?.line3 || '',
-    image_key: nowPlaying.image_key || null,
-  };
-  return value.track || value.artist || value.image_key ? value : null;
 }
 
 function rememberNowPlaying(zone) {
@@ -237,7 +228,13 @@ function rememberNowPlaying(zone) {
   if (previous
       && previous.track === nowPlaying.track
       && previous.artist === nowPlaying.artist
+      && previous.subtitle === nowPlaying.subtitle
       && previous.image_key === nowPlaying.image_key) return;
+  if (twoLineTextDiffers(zone.now_playing)) {
+    // Radio and the like: worth seeing exactly what Roon sent.
+    console.log('[now-playing] two- and three-line text differ in', zone.display_name || key,
+      JSON.stringify({ two_line: zone.now_playing.two_line, three_line: zone.now_playing.three_line }));
+  }
   lastNowPlayingByZone.set(key, nowPlaying);
   while (lastNowPlayingByZone.size > NOW_PLAYING_CACHE_LIMIT) {
     lastNowPlayingByZone.delete(lastNowPlayingByZone.keys().next().value);

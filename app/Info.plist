@@ -1,43 +1,42 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
-  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleIdentifier</key>
-  <string>com.lawrencebrown.RoonVolume</string>
-  <key>CFBundleName</key>
-  <string>Volume for Roon</string>
-  <key>CFBundleDisplayName</key>
-  <string>Volume for Roon</string>
-  <key>CFBundleExecutable</key>
-  <string>RoonVolume</string>
-  <key>CFBundlePackageType</key>
-  <string>APPL</string>
-  <key>CFBundleVersion</key>
-  <string>171</string>
-  <key>CFBundleShortVersionString</key>
-  <string>1.7.1</string>
-  <key>LSUIElement</key>
-  <true/>
-  <key>NSHighResolutionCapable</key>
-  <true/>
-  <key>LSApplicationCategoryType</key>
-  <string>public.app-category.music</string>
-  <key>NSLocalNetworkUsageDescription</key>
-  <string>Volume for Roon connects to Roon on your local network to show and control playback.</string>
-  <key>LSMinimumSystemVersion</key>
-  <string>13.5</string>
-  <key>SUFeedURL</key>
-  <string>https://github.com/lawrencebrown/volume-for-roon/releases/latest/download/appcast.xml</string>
-  <key>SUPublicEDKey</key>
-  <string>cLFZw3BgMylQdVh1K0t34SC67qn/An4oFqxIeBcOaLk=</string>
-  <key>SURequireSignedFeed</key>
-  <true/>
-  <key>SUVerifyUpdateBeforeExtraction</key>
-  <true/>
-  <key>SUEnableAutomaticChecks</key>
-  <true/>
-  <key>SUEnableSystemProfiling</key>
-  <false/>
+	<key>CFBundleDisplayName</key>
+	<string>Volume for Roon</string>
+	<key>CFBundleExecutable</key>
+	<string>RoonVolume</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.lawrencebrown.RoonVolume</string>
+	<key>CFBundleName</key>
+	<string>Volume for Roon</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.7.2</string>
+	<key>CFBundleVersion</key>
+	<string>172</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.music</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.5</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Volume for Roon connects to Roon on your local network to show and control playback.</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUEnableSystemProfiling</key>
+	<false/>
+	<key>SUFeedURL</key>
+	<string>https://github.com/lawrencebrown/volume-for-roon/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>cLFZw3BgMylQdVh1K0t34SC67qn/An4oFqxIeBcOaLk=</string>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
 </dict>
 </plist>

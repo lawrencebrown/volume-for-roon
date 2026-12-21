@@ -2,7 +2,7 @@
 
 Control Roon from your Mac menu bar. See what's playing in each zone, change the volume, mute, pause, or move the music to another room. Search your Roon library and play an artist, album, track or playlist, or start a random album.
 
-**[Download for Mac](https://volume-for-roon.lawrencebrown.eu)** · [Latest release](https://github.com/lawrencebrown/volume-for-roon/releases/latest) · macOS 13.5 or later, Apple silicon and Intel, notarized by Apple
+**[Download for Mac](https://volume-for-roon.lawrencebrown.eu)** · [Latest release](https://github.com/lawrencebrown/volume-for-roon/releases/latest) · [What's new](CHANGELOG.md) · macOS 13.5 or later, Apple silicon and Intel, notarized by Apple
 
 <img src="docs/menu.png" width="300" alt="The Volume for Roon menu: a zone with its track, volume buttons with the volume between them, mute, pause and transfer, then Open Roon, Library, Random Album and Settings.">
 
@@ -14,7 +14,13 @@ Volume for Roon is an independent app and is not affiliated with or endorsed by 
 2. Open the app. A setup window finds Roon, asks you to enable the extension in Roon (**Settings → Extensions**) and to choose a zone. Allow local network access when macOS asks.
 3. Click **R** in the menu bar. Turn on **Open at login** in Settings if you want it to start when you sign in.
 
-From version 1.7.0 the app offers new versions itself: a dot appears on **R** and the menu shows **Update available**. Choose **View Update…** to read what's new and install it. Your Roon pairing and settings are kept. For 1.6.0 and earlier, download the new version and replace the old app.
+## Updates
+
+From version 1.7.0 the app checks for new versions once a day. When one is ready, a dot appears on **R** and the menu shows **View Update…**. Choose it to read what's new, then install; the app restarts with your Roon pairing and settings kept. Nothing opens on its own. Check now or turn checking off in **Settings → Updates**.
+
+Every version's notes are in [CHANGELOG.md](CHANGELOG.md). For 1.6.0 and earlier, download the new version and replace the old app.
+
+## If something's wrong
 
 If the app can't find Roon, check that Roon Server is running on the same network. Then open **System Settings → Privacy & Security → Local Network**, turn on **Volume for Roon**, and quit and reopen the app. macOS applies this setting only when an app starts.
 
@@ -24,12 +30,27 @@ If you can't see **R**, the menu bar may be full, or an app such as Ice or Barte
 
 - **Volume:** − and + change the volume by the step set in Settings. The speaker mutes.
 - **Move the music:** click the arrows beside the controls to list the zones, then choose one. If that zone is playing, choose it again to confirm. Moving the music can replace that zone's queue.
-- **Library…** lists your playlists. Type to search your artists, albums and tracks. The arrow keys move through the results, Return plays, and Escape clears the search, then closes the menu. A click plays in the zone you're controlling; hover a row and click **⋯** to choose another zone.
+- **Library…** lists your playlists. Type to search your artists, albums and tracks. The arrow keys move through the results, Return plays, and Escape clears the search, then closes the menu. A click plays in the zone you're controlling. To play somewhere else, hover a row and click the speaker arrow at its end, or press **Option-Return**, then choose a zone; **Back** returns to the list.
 - **Random Album…** plays an album picked at random from your library. With more than one zone, it lists them so you can choose where.
 - **Keyboard shortcuts:** set shortcuts in Settings for play or pause, previous, next, volume and mute. They work in any app, on the zone where music last started, or else your default zone. After a shortcut pauses a zone, pressing it again resumes that zone.
 - **Choose which zones show:** right-click a zone to hide it until it plays, or to show it always, only when playing, or never. Settings → Zones to Show has the same choices.
 - **Hide quiet zones:** after a zone stops, a Hide button appears over its artwork. In Settings you choose how soon, and whether quiet zones hide on their own.
-- **Settings:** the zone used when nothing is playing, the volume step, whether to show the volume number, mute button, previous and next, and Random Album, which zones show, whether the mini player shows on every desktop, keyboard shortcuts, whether search includes your streaming services, open at login, update checks, the setup guide, Check Connection, Copy Diagnostics, Restart and Quit.
+- **Settings:** opened from the menu, it appears beside the menu and leaves it open, so you see each change as you make it. It has the zone used when nothing is playing, the volume step, whether to show the volume number, mute button, previous and next, and Random Album, which zones show, whether the mini player shows on every desktop, keyboard shortcuts, whether search includes your streaming services, open at login, update checks, the setup guide, Check Connection, Copy Diagnostics, Restart and Quit.
+
+## Mini player
+
+Choose **Show Mini Player** in the menu for a small window that stays above your other windows. It shows one zone's artwork, track and artist, with the same controls as the menu. Drag it anywhere, and drag its edge to change its shape:
+
+- **Strip:** short and wide, with the artwork at the left, like a menu row.
+- **Artwork:** a square of artwork, with the details and controls over it when you hover.
+- **Large:** artwork the full width, with the details and controls below it.
+- **Up Next:** pull it down further to see the zone's queue. Click a song to play from it.
+
+Swipe sideways with two fingers to move between zones, or click the zone's name to choose one. Esc or Command-W closes it. By default it shows on every desktop; turn off **Show on all desktops** in **Settings → Mini Player** to keep it on one.
+
+## Feedback
+
+Report bugs and suggest ideas in the [Volume for Roon thread](https://community.roonlabs.com/t/volume-for-roon-control-roon-from-your-mac-menu-bar/328399) on the Roon forum, or use the address in **Settings → Feedback**. **Copy Diagnostics** in Settings gives details that help with a bug report.
 
 ## Privacy
 

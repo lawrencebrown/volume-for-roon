@@ -51,8 +51,13 @@ private let compactPlaylistViewportHeight: CGFloat = compactPlaylistRowHeight * 
 private let compactPlaylistHeaderHeight: CGFloat = 22
 private let compactPlaylistSearchHeight: CGFloat = 38
 private let compactPlaylistAreaHeight: CGFloat = compactPlaylistSearchHeight + compactPlaylistViewportHeight
+// The Back row and the "Play In" heading above a Library item's zones.
+private let libraryZoneHeaderHeight: CGFloat = 46
 private let compactFooterRowHeight: CGFloat = 32
 // Open Roon, Mini Player, Library, Random Album (unless turned off) and Settings.
+// How long the menu takes to ease to a new size after a change in Settings.
+private let menuChangeDuration: TimeInterval = 0.26
+
 private func compactFooterHeight(showsRandomAlbum: Bool) -> CGFloat {
     compactFooterRowHeight * (showsRandomAlbum ? 5 : 4)
 }
@@ -329,8 +334,18 @@ struct CompactZoneDisplay {
         PlaybackGrid.start + PlaybackGrid.diameter + Self.volumePadding + volumeSlot / 2
     }
 
+    // Extra room before the transfer arrows, split by a thin bar, so a click
+    // meant for next does not open the transfer list.
+    static let transferSpacing: CGFloat = 10
+
     var transferCenter: CGFloat {
-        controlCenter(controlCount)
+        controlCenter(controlCount) + Self.transferSpacing
+    }
+
+    // Halfway between the last playback control and the transfer arrows.
+    var transferDividerX: CGFloat {
+        let lastEdge = controlCenter(controlCount - 1) + PlaybackGrid.diameter / 2
+        return (lastEdge + transferCenter - PlaybackGrid.diameter / 2) / 2
     }
 
     let pendingText: String?
@@ -610,30 +625,36 @@ struct LibrarySearchResult {
 
 }
 
-// A Library row: a playlist or a search result. A click plays it in the
-// zone the menu controls. While the row is highlighted, a ⋯ button at its end
-// opens a menu of zones to play it in instead; so does a right-click.
-// Keeps what to play, so a choice still works if the menu is rebuilt
-// while the zone menu is open and the row goes away.
-final class LibraryZoneChoice: NSObject {
-    weak var row: PlaylistMenuButton?
-    let playlistTitle: String
-    let searchResult: LibrarySearchResult?
-    let zoneIdentifier: String
-    init(row: PlaylistMenuButton, zoneIdentifier: String) {
-        self.row = row
-        playlistTitle = row.playlistTitle
-        searchResult = row.searchResult
-        self.zoneIdentifier = zoneIdentifier
+// The top of a Library item's zone list: a blue chevron and the item's name.
+// A click goes back to the Library list.
+final class LibraryBackButton: FooterMenuButton {
+    override func drawRowContent() {
+        let configuration = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        if let chevron = tintedSymbol("chevron.left", configuration: configuration, color: .controlAccentColor) {
+            chevron.draw(in: NSRect(x: 15, y: round((bounds.height - chevron.size.height) / 2),
+                                    width: chevron.size.width, height: chevron.size.height),
+                         from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        }
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        (title as NSString).draw(
+            with: NSRect(x: 31, y: round((bounds.height - 17) / 2), width: max(0, bounds.width - 46), height: 17),
+            options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+            attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+                         .foregroundColor: NSColor.labelColor, .paragraphStyle: style]
+        )
     }
 }
 
+// A Library row: a playlist or a search result. A click plays it in the
+// zone the menu controls. While the row is highlighted, a speaker arrow at its end
+// slides in the list of zones to play it in instead.
 class PlaylistMenuButton: FooterMenuButton {
     var playlistTitle = ""
     var searchResult: LibrarySearchResult?
     var onChooseZone: ((PlaylistMenuButton) -> Void)?
 
-    static let moreWidth: CGFloat = 22
+    static let moreWidth: CGFloat = 28
 
     var moreRect: NSRect {
         NSRect(x: bounds.width - 12 - Self.moreWidth, y: round((bounds.height - 18) / 2),
@@ -641,7 +662,7 @@ class PlaylistMenuButton: FooterMenuButton {
     }
 
     // Room kept at the end of the text, hovered or not, so titles do not
-    // shift when the ⋯ appears.
+    // shift when the speaker arrow appears.
     var textTrailingInset: CGFloat {
         onChooseZone == nil ? 15 : bounds.width - moreRect.minX + 4
     }
@@ -652,13 +673,25 @@ class PlaylistMenuButton: FooterMenuButton {
 
     func drawMoreButton() {
         guard showsMore else { return }
-        let configuration = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
-        guard let icon = tintedSymbol("ellipsis", configuration: configuration, color: .secondaryLabelColor)
-        else { return }
+        // A speaker and an arrow: this opens the zones to play in, to the right.
+        let speaker = tintedSymbol("hifispeaker.fill", configuration: .init(pointSize: 11, weight: .regular),
+                                   color: .secondaryLabelColor)
+        let arrow = tintedSymbol("chevron.right", configuration: .init(pointSize: 9, weight: .bold),
+                                 color: .secondaryLabelColor)
+        guard let speaker, let arrow else { return }
         let rect = moreRect
-        icon.draw(in: NSRect(x: round(rect.midX - icon.size.width / 2), y: round(rect.midY - icon.size.height / 2),
-                             width: icon.size.width, height: icon.size.height),
-                  from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        let gap: CGFloat = 4
+        // Centre on the title's capital letters, not the row, which sits lower.
+        let font = NSFont.systemFont(ofSize: textSize)
+        let centerY = textOriginY + font.ascender - font.capHeight / 2
+        let scale = window?.backingScaleFactor ?? 2
+        var x = round(rect.maxX - arrow.size.width - gap - speaker.size.width)
+        for icon in [speaker, arrow] {
+            icon.draw(in: NSRect(x: x, y: (round((centerY - icon.size.height / 2) * scale) / scale),
+                                 width: icon.size.width, height: icon.size.height),
+                      from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            x += icon.size.width + gap
+        }
     }
 
     override func drawRowContent() {
@@ -841,6 +874,11 @@ final class SearchArtwork {
 final class PlaylistAreaView: NSView {
     weak var searchField: NSSearchField?
     weak var scrollView: PlaylistScrollView?
+    // Off while a Library item's zones are shown: the list takes the field's
+    // room, and the field moves out of sight but keeps the keyboard.
+    var showsSearch = true {
+        didSet { resizeSubviews(withOldSize: bounds.size) }
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -853,13 +891,13 @@ final class PlaylistAreaView: NSView {
     }
 
     override func resizeSubviews(withOldSize oldSize: NSSize) {
-        let listHeight = max(0, bounds.height - compactPlaylistSearchHeight)
+        let listHeight = max(0, bounds.height - (showsSearch ? compactPlaylistSearchHeight : 0))
         scrollView?.frame = NSRect(x: 0, y: 0, width: bounds.width, height: listHeight)
         if let searchField {
             // Held at the top, so the area reveals it top first as it opens.
             let fieldHeight = searchField.frame.height
             searchField.frame.origin = NSPoint(x: 10,
-                y: bounds.height - (compactPlaylistSearchHeight + fieldHeight) / 2)
+                y: showsSearch ? bounds.height - (compactPlaylistSearchHeight + fieldHeight) / 2 : bounds.height + 10)
             searchField.frame.size.width = bounds.width - 20
         }
     }
@@ -930,6 +968,43 @@ final class MenuPopoverContainerView: NSView {
         }
     }
     var transferButtons: [String: NSButton] = [:]
+
+    // Volume levels just turned on fade in, as the buttons beside them do.
+    private var volumeFadeZones: Set<String> = []
+    private var volumeFadeStart: TimeInterval = 0
+    private var volumeFadeTimer: Timer?
+
+    func fadeInVolumes(of zoneIdentifiers: Set<String>) {
+        guard !zoneIdentifiers.isEmpty else { return }
+        volumeFadeZones = zoneIdentifiers
+        volumeFadeStart = ProcessInfo.processInfo.systemUptime
+        volumeFadeTimer?.invalidate()
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            guard let self else { return timer.invalidate() }
+            if self.volumeFadeProgress >= 1 {
+                timer.invalidate()
+                self.volumeFadeZones = []
+            }
+            self.setNeedsDisplay(self.bounds)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        volumeFadeTimer = timer
+    }
+
+    private var volumeFadeProgress: CGFloat {
+        min(1, CGFloat((ProcessInfo.processInfo.systemUptime - volumeFadeStart) / menuChangeDuration))
+    }
+
+    private func volumeAlpha(for zone: CompactZoneDisplay) -> CGFloat {
+        guard volumeFadeZones.contains(zone.identifier) else { return 1 }
+        let remaining = 1 - volumeFadeProgress
+        return 1 - remaining * remaining * remaining
+    }
+
+    override func removeFromSuperview() {
+        volumeFadeTimer?.invalidate()
+        super.removeFromSuperview()
+    }
 
     func positionTransferButtons() {
         for zone in zones {
@@ -1301,7 +1376,7 @@ final class MenuPopoverContainerView: NSView {
         ]
         let volumeAttributes: [NSAttributedString.Key: Any] = [
             .font: PlaybackGrid.volumeFont,
-            .foregroundColor: NSColor.labelColor.withAlphaComponent(1),
+            .foregroundColor: NSColor.labelColor.withAlphaComponent(volumeAlpha(for: zone)),
         ]
 
         let zoneName = zone.name.hasSuffix(":") ? zone.name : "\(zone.name):"
@@ -1323,6 +1398,11 @@ final class MenuPopoverContainerView: NSView {
 
         let volumeOrigin = NSPoint(x: zone.volumeCenter - zone.volumeWidth / 2, y: rowY + 2)
         (zone.volume as NSString).draw(at: volumeOrigin, withAttributes: volumeAttributes)
+
+        if zone.controlCount > 0 {
+            NSColor.labelColor.withAlphaComponent(0.18).setFill()
+            NSRect(x: round(zone.transferDividerX - 0.5), y: rowY + 3, width: 1, height: 12).fill()
+        }
     }
 
     private func drawHideOverlay(in artworkRect: NSRect) {
@@ -1803,6 +1883,14 @@ private struct ZoneShowRow: View {
 }
 
 @MainActor
+// Settings. While the menu is open beside it, it never takes the keyboard:
+// the menu closes when another window does, and Settings has no text to
+// type, so its switches can change the menu while it stays open.
+final class SettingsWindow: NSWindow {
+    var allowsKey = true
+    override var canBecomeKey: Bool { allowsKey }
+}
+
 final class SetupWindowController: NSWindowController, NSWindowDelegate, ObservableObject {
     // Allow room for the grouped rows, connection instructions, and footer feedback.
     private static let preferredContentSize = NSSize(width: 500, height: 660)
@@ -1908,7 +1996,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
     }
 
     convenience init(onSaved: (() -> Void)? = nil) {
-        let window = NSWindow(
+        let window = SettingsWindow(
             contentRect: NSRect(origin: .zero, size: Self.preferredContentSize),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
@@ -1931,13 +2019,28 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
         }
     }
 
-    func show(on screen: NSScreen?) {
+    // True while the menu is open: Settings then leaves the keyboard to it.
+    var keepsMenuOpen = false {
+        didSet { (window as? SettingsWindow)?.allowsKey = !keepsMenuOpen }
+    }
+
+    // Opened from the open menu, Settings goes beside it and leaves it open,
+    // so changes to the menu show as they are made.
+    func show(on screen: NSScreen?, besideMenu menuFrame: NSRect? = nil) {
         guard let window else { return }
-        if let screen = screen ?? NSScreen.main {
+        let wasVisible = window.isVisible
+        if let screen = screen ?? NSScreen.main, !wasVisible || menuFrame == nil {
             fitWindow(window, on: screen)
+            if let menuFrame { place(window, besideMenu: menuFrame, on: screen) }
         }
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if menuFrame != nil {
+            keepsMenuOpen = true
+            window.orderFrontRegardless()
+        } else {
+            keepsMenuOpen = false
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
         refresh()
         if refreshTimer == nil {
             refreshTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
@@ -1965,6 +2068,20 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, Observa
             x: visibleFrame.midX - frame.width / 2,
             y: visibleFrame.midY - frame.height / 2
         )
+        window.setFrame(frame, display: false)
+    }
+
+    // To the left of the menu, tops level, or to its right if there is no room.
+    private func place(_ window: NSWindow, besideMenu menuFrame: NSRect, on screen: NSScreen) {
+        let visible = screen.visibleFrame.insetBy(dx: 12, dy: 12)
+        var frame = window.frame
+        let gap: CGFloat = 12
+        if menuFrame.minX - gap - frame.width >= visible.minX {
+            frame.origin.x = menuFrame.minX - gap - frame.width
+        } else {
+            frame.origin.x = min(menuFrame.maxX + gap, visible.maxX - frame.width)
+        }
+        frame.origin.y = max(visible.minY, min(menuFrame.maxY, visible.maxY) - frame.height)
         window.setFrame(frame, display: false)
     }
 
@@ -2209,6 +2326,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     private var librarySearchFailed = false
     private var librarySearchTask: Task<Void, Never>?
     private weak var compactPlaylistScrollView: PlaylistScrollView?
+    // The Library item whose zones are shown in place of the list, and where
+    // the list was scrolled to, for going back.
+    private var libraryZoneItem: (title: String, result: LibrarySearchResult?)?
+    private var libraryZoneReturnOffset: CGFloat = 0
     var zoneVisibility = storedZoneVisibility()
     var hoverHideDelay = storedHoverHideDelay()
     var hiddenCompactZoneIDs: Set<String> {
@@ -2325,7 +2446,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         guard (notification.object as AnyObject?) !== self, !isSimulatorLaunch else { return }
         zoneVisibility = storedZoneVisibility()
         hoverHideDelay = storedHoverHideDelay()
-        rebuildCompactPopoverContent()
+        rebuildCompactPopoverContentAnimated()
         updateMiniPlayer()
     }
 
@@ -2844,17 +2965,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         miniPlayer?.showsOnAllDesktops = miniPlayerOnAllDesktops
         clearCompactViewReferences()
         refreshNowPlayingIfNeeded()
+        // Redraw an open menu now, so a change made in Settings beside it shows.
+        rebuildCompactPopoverContentAnimated()
         updateMiniPlayer()
     }
 
-    @MainActor private func showSetup(on screen: NSScreen?) {
+    @MainActor private func showSetup(on screen: NSScreen?, besideMenu menuFrame: NSRect? = nil) {
         if setupWindow == nil {
             setupWindow = SetupWindowController { [weak self] in
                 self?.pollStatus()
             }
             setupWindow?.onShowGuide = { [weak self] in self?.showSetupGuide(resume: true) }
+            // Recording a shortcut needs the keyboard, so the menu closes first.
+            setupWindow?.shortcuts.willRecord = { [weak self] in
+                guard let self else { return }
+                if self.isSystemPanelVisible { self.compactPanelContentView?.window?.close() }
+                self.setupWindow?.keepsMenuOpen = false
+                self.setupWindow?.window?.makeKeyAndOrderFront(nil)
+            }
         }
-        setupWindow?.show(on: screen)
+        setupWindow?.show(on: screen, besideMenu: isSystemPanelVisible ? menuFrame : nil)
         updatePollInterval()
     }
 
@@ -2868,12 +2998,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
 
     fileprivate func systemPanelDidAppear() {
         isSystemPanelVisible = true
+        // Settings already open leaves the keyboard to the menu, so using it keeps the menu open.
+        if setupWindow?.window?.isVisible == true { setupWindow?.keepsMenuOpen = true }
         panelScreen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
         isCompactPlaylistListExpanded = false
         isRandomAlbumListExpanded = false
         compactPlaylistScrollOffset = 0
         compactPlaylistQuery = ""
         resetLibrarySearch()
+        libraryZoneItem = nil
         installKeyboardMonitor()
         // The menu was built when it last closed; catch up with what changed since.
         updateCompactPopoverVolume()
@@ -2884,6 +3017,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
 
     fileprivate func systemPanelDidDisappear() {
         isSystemPanelVisible = false
+        setupWindow?.keepsMenuOpen = false
         // Check once more soon after closing, then settle to the slower pace.
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -3055,7 +3189,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     // The screen whose menu bar opened the panel, taken from the click.
     private var panelScreen: NSScreen?
 
-    fileprivate func resizePanel(to height: CGFloat) {
+    fileprivate func resizePanel(width: CGFloat, height: CGFloat) {
         guard let window = compactPanelContentView?.window, window.isVisible,
               let screen = panelScreen ?? window.screen else { return }
         var frame = window.frame
@@ -3066,7 +3200,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         guard frame.maxY > menuBarBottom - 24, frame.maxY <= screen.frame.maxY,
               screen.frame.minX...screen.frame.maxX ~= frame.midX else { return }
         let top = frame.maxY
-        frame.size.height = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: compactMenuWidth, height: height)).height
+        // Width too: left to SwiftUI it follows a frame late, and a narrower
+        // menu shows a strip of empty window down its right edge.
+        frame.size = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: width, height: height)).size
         frame.origin.y = top - frame.height
         guard frame.minY >= screen.visibleFrame.minY else { return }
         guard frame != window.frame else { return }
@@ -3123,7 +3259,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     }
 
     fileprivate var playlistAreaHeight: CGFloat {
-        isCompactPlaylistListExpanded ? compactPlaylistAreaHeight : 0
+        isCompactPlaylistListExpanded ? libraryAreaHeight : 0
+    }
+
+    // The Library area is as tall as its zone list needs, so a Library item's
+    // zones fit with room to spare: the Back row, the heading, each zone, and
+    // a little space below. Never shorter than six results under the search
+    // field, and from eight zones on the list scrolls instead.
+    fileprivate var libraryAreaHeight: CGFloat {
+        let zones = CGFloat(min(max(libraryZoneChoices.count, 1), 7))
+        return max(compactPlaylistAreaHeight, libraryZoneHeaderHeight + zones * 32 + 12)
+    }
+
+    private var libraryListViewportHeight: CGFloat {
+        libraryAreaHeight - compactPlaylistSearchHeight
     }
 
     // Six rows at most; more scroll, as in the transfer list.
@@ -3227,7 +3376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     }
 
     @MainActor @objc private func zoneMenuOpenSettings(_ sender: NSMenuItem) {
-        showSetup(on: compactPanelContentView?.window?.screen)
+        showSetup(on: compactPanelContentView?.window?.screen, besideMenu: compactPanelContentView?.window?.frame)
     }
 
     // From a zone's right-click menu. Choosing how a zone shows also undoes Hide.
@@ -3395,7 +3544,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             identifier: identifier,
             name: zone.name,
             track: track.isEmpty ? "Not playing" : track,
-            artist: zone.artist,
+            // Two lines here, so Roon's two-line text: right for radio too.
+            artist: zone.subtitle,
             volume: showVolumeNumber && zone.hasVolume ? zoneVolumeText(zone) : "",
             artwork: zoneArtworkImages[identifier],
             controlCount: zoneControls(zone).count,
@@ -3447,7 +3597,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         }
         if showsNoZonesMessage {
             let message = NSHostingView(rootView: NoZonesShownView { [weak self] in
-                self?.showSetup(on: self?.compactPanelContentView?.window?.screen)
+                self?.showSetup(on: self?.compactPanelContentView?.window?.screen,
+                                besideMenu: self?.compactPanelContentView?.window?.frame)
             })
             message.frame = NSRect(x: 0, y: frame.height - noZonesMessageHeight,
                                    width: frame.width, height: noZonesMessageHeight)
@@ -3609,7 +3760,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     }
 
     private func makePlaylistArea(width: CGFloat) -> PlaylistAreaView {
-        let area = PlaylistAreaView(frame: NSRect(x: 0, y: 0, width: width, height: compactPlaylistAreaHeight))
+        let area = PlaylistAreaView(frame: NSRect(x: 0, y: 0, width: width, height: libraryAreaHeight))
 
         let scrollView = PlaylistScrollView(frame: .zero)
         scrollView.borderType = .noBorder
@@ -3655,6 +3806,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         guard sender.stringValue != compactPlaylistQuery else { return }
         compactPlaylistQuery = sender.stringValue
         compactPlaylistScrollOffset = 0
+        if libraryZoneItem != nil { closeLibraryZones(restoringScroll: false) }
         scheduleLibrarySearch()
         if let scrollView = compactPlaylistScrollView { fillPlaylistRows(in: scrollView) }
     }
@@ -3763,6 +3915,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     }
 
     private func fillPlaylistRows(in scrollView: PlaylistScrollView) {
+        if let item = libraryZoneItem {
+            fillLibraryZones(for: item, in: scrollView)
+            return
+        }
         let width = scrollView.frame.width
         let rows = playlistRows
         let documentView = FlippedPlaylistView(frame: NSRect(x: 0, y: 0, width: width, height: 0))
@@ -3808,11 +3964,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             }
             y += compactPlaylistRowHeight
         }
-        let documentHeight = max(compactPlaylistViewportHeight, y)
+        let viewport = libraryListViewportHeight
+        let documentHeight = max(viewport, y)
         documentView.frame.size.height = documentHeight
-        scrollView.hasVerticalScroller = y > compactPlaylistViewportHeight
+        scrollView.hasVerticalScroller = y > viewport
         scrollView.documentView = documentView
-        let maxOffset = max(0, documentHeight - compactPlaylistViewportHeight)
+        let maxOffset = max(0, documentHeight - viewport)
         scrollView.contentView.scroll(to: NSPoint(x: 0, y: min(compactPlaylistScrollOffset, maxOffset)))
         scrollView.reflectScrolledClipView(scrollView.contentView)
     }
@@ -3823,10 +3980,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         button.target = self
         button.action = #selector(compactPlaylistClicked(_:))
         button.setAccessibilityLabel(label)
-        button.onChooseZone = { [weak self] row in self?.showLibraryZoneMenu(for: row) }
+        button.onChooseZone = { [weak self] row in self?.openLibraryZones(for: row) }
     }
 
-    // The zones a Library item can be played in, from its ⋯ menu: every zone
+    // The zones a Library item can be played in, from its speaker arrow: every zone
     // not set to Never, the one a click plays in first, then by name.
     private var libraryZoneChoices: [RoonZoneSnapshot] {
         let target = controlledZone?.identifier
@@ -3843,62 +4000,157 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             }
     }
 
-    // A menu of zones to play in: the zone a plain click uses is ticked, and
-    // zones already playing say so.
-    private func zoneChoiceMenu(
-        heading: String,
-        zones: [RoonZoneSnapshot],
-        makeItem: (RoonZoneSnapshot, String) -> NSMenuItem
-    ) -> NSMenu {
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        let title = NSMenuItem(title: heading, action: nil, keyEquivalent: "")
-        title.isEnabled = false
-        menu.addItem(title)
+    // The speaker arrow on a Library row shows the zones to play it in, in
+    // place of the list, with the Output list's look; Back returns to the list.
+    private func openLibraryZones(for row: PlaylistMenuButton) {
+        guard !isStartingPlayback, let scrollView = compactPlaylistScrollView else { return }
+        libraryZoneReturnOffset = scrollView.contentView.bounds.minY
+        slideLibraryArea(forward: true) {
+            libraryZoneItem = (row.playlistTitle, row.searchResult)
+            (scrollView.superview as? PlaylistAreaView)?.showsSearch = false
+            compactPlaylistScrollOffset = 0
+            fillPlaylistRows(in: scrollView)
+        }
+    }
+
+    private func closeLibraryZones(restoringScroll: Bool = true) {
+        guard libraryZoneItem != nil else { return }
+        libraryZoneItem = nil
+        guard let scrollView = compactPlaylistScrollView else { return }
+        slideLibraryArea(forward: false, animated: restoringScroll) {
+            (scrollView.superview as? PlaylistAreaView)?.showsSearch = true
+            compactPlaylistScrollOffset = restoringScroll ? libraryZoneReturnOffset : 0
+            fillPlaylistRows(in: scrollView)
+        }
+    }
+
+    // Going into a Library item's zones slides the list off to the left and
+    // the zones in from the right, like a page in Settings; Back slides the
+    // other way. A picture of the old view leaves while the new one arrives.
+    private func slideLibraryArea(forward: Bool, animated: Bool = true, change: () -> Void) {
+        guard animated, isSystemPanelVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              let area = compactPlaylistScrollView?.superview as? PlaylistAreaView,
+              area.window != nil, let picture = area.bitmapImageRepForCachingDisplay(in: area.bounds) else {
+            change()
+            return
+        }
+        area.cacheDisplay(in: area.bounds, to: picture)
+        change()
+
+        let image = NSImage(size: area.bounds.size)
+        image.addRepresentation(picture)
+        let leaving = NSImageView(frame: area.bounds)
+        leaving.image = image
+        leaving.imageScaling = .scaleNone
+        leaving.wantsLayer = true
+        area.addSubview(leaving)
+
+        let width = area.bounds.width
+        let timing = CAMediaTimingFunction(controlPoints: 0.2, 0, 0, 1)
+        let duration: CFTimeInterval = 0.32
+        func slide(_ view: NSView, from start: CGFloat, to end: CGFloat, fade: (CGFloat, CGFloat)? = nil) {
+            view.wantsLayer = true
+            guard let layer = view.layer else { return }
+            let move = CABasicAnimation(keyPath: "transform.translation.x")
+            move.fromValue = start
+            move.toValue = end
+            var animations: [CAAnimation] = [move]
+            if let fade {
+                let opacity = CABasicAnimation(keyPath: "opacity")
+                opacity.fromValue = fade.0
+                opacity.toValue = fade.1
+                animations.append(opacity)
+            }
+            let group = CAAnimationGroup()
+            group.animations = animations
+            group.duration = duration
+            group.timingFunction = timing
+            group.fillMode = .forwards
+            group.isRemovedOnCompletion = false
+            layer.add(group, forKey: "librarySlide")
+        }
+        // The old view moves a third of the way and fades, the new one comes
+        // in the whole width, so the eye follows the new one.
+        let direction: CGFloat = forward ? 1 : -1
+        slide(leaving, from: 0, to: -direction * width / 3, fade: (1, 0))
+        for view in area.subviews where view !== leaving {
+            slide(view, from: direction * width, to: 0)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak area, weak leaving] in
+            leaving?.removeFromSuperview()
+            for view in area?.subviews ?? [] { view.layer?.removeAnimation(forKey: "librarySlide") }
+        }
+    }
+
+    @objc private func libraryZonesBackClicked(_ sender: Any?) {
+        closeLibraryZones()
+    }
+
+    private func fillLibraryZones(for item: (title: String, result: LibrarySearchResult?), in scrollView: PlaylistScrollView) {
+        let width = scrollView.frame.width
+        let zones = libraryZoneChoices
+        let isArtist = item.result?.section == "Artists"
+        let documentView = FlippedPlaylistView(frame: NSRect(x: 0, y: 0, width: width, height: 0))
+        var y: CGFloat = 0
+
+        // libraryAreaHeight leaves room for these two rows and the zones.
+        let back = LibraryBackButton(frame: NSRect(x: 0, y: y, width: width, height: 26))
+        back.title = item.title
+        back.hoverColor = NSColor.labelColor.withAlphaComponent(0.12)
+        back.hoverInsetY = 1
+        back.target = self
+        back.action = #selector(libraryZonesBackClicked(_:))
+        back.setAccessibilityLabel("Back to Library")
+        documentView.addSubview(back)
+        y += 26
+
+        let header = SearchSectionHeader(frame: NSRect(x: 0, y: y, width: width, height: 20))
+        header.title = isArtist ? "Shuffle In" : "Play In"
+        header.isEnabled = false
+        header.setAccessibilityRole(.staticText)
+        documentView.addSubview(header)
+        y += 20
+
         if zones.isEmpty {
-            let none = NSMenuItem(title: "No zones available", action: nil, keyEquivalent: "")
+            let none = PlaylistMenuButton(frame: NSRect(x: 0, y: y, width: width, height: compactPlaylistRowHeight))
+            none.title = "No zones available"
+            none.textOriginY = 5
             none.isEnabled = false
-            menu.addItem(none)
+            documentView.addSubview(none)
+            y += compactPlaylistRowHeight
         }
         let target = controlledZone?.identifier
         for zone in zones {
             guard let identifier = zone.identifier else { continue }
-            let item = makeItem(zone, identifier)
-            item.target = self
-            item.indentationLevel = 1
-            if identifier == target { item.state = .on }
-            if zone.isPlayingOrLoading {
-                // A dim note rather than an icon, so the names stay in line.
-                let title = NSMutableAttributedString(string: zone.name, attributes: [.font: NSFont.menuFont(ofSize: 0)])
-                title.append(NSAttributedString(string: "  Playing", attributes: [
-                    .font: NSFont.menuFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor,
-                ]))
-                item.attributedTitle = title
-            }
-            menu.addItem(item)
+            let button = OutputMenuButton(frame: NSRect(x: 0, y: y, width: width, height: 32))
+            button.symbolName = OutputMenuButton.symbol(for: zone.name)
+            button.isCurrent = identifier == target
+            button.title = zone.name + (zone.isPlayingOrLoading ? "  ·  Playing" : "")
+            // The same hover as the transfer and Random Album lists.
+            button.hoverColor = NSColor.labelColor.withAlphaComponent(0.12)
+            button.hoverInsetY = 1
+            button.setAccessibilityLabel("\(isArtist ? "Shuffle" : "Play") \(item.title) in \(zone.name)")
+            button.identifier = NSUserInterfaceItemIdentifier(identifier)
+            button.target = self
+            button.action = #selector(libraryZoneChosen(_:))
+            button.isEnabled = isRoonReady
+            documentView.addSubview(button)
+            button.installIcon()
+            y += 32
         }
-        return menu
+        let viewport = libraryAreaHeight
+        documentView.frame.size.height = max(viewport, y)
+        scrollView.hasVerticalScroller = y > viewport
+        scrollView.documentView = documentView
+        scrollView.contentView.scroll(to: .zero)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
-    private func showLibraryZoneMenu(for row: PlaylistMenuButton) {
-        guard !isStartingPlayback else { return }
-        let isArtist = row.searchResult?.section == "Artists"
-        let menu = zoneChoiceMenu(heading: isArtist ? "Shuffle In" : "Play In", zones: libraryZoneChoices) { zone, identifier in
-            let item = NSMenuItem(title: zone.name, action: #selector(libraryZoneChosen(_:)), keyEquivalent: "")
-            item.representedObject = LibraryZoneChoice(row: row, zoneIdentifier: identifier)
-            item.setAccessibilityLabel("\(isArtist ? "Shuffle" : "Play") \(row.playlistTitle) in \(zone.name)")
-            return item
+    @objc private func libraryZoneChosen(_ sender: OutputMenuButton) {
+        guard let identifier = sender.identifier?.rawValue, let item = libraryZoneItem else { return }
+        startCompactPlaylist(item.title, result: item.result, on: identifier, sender: sender) { [weak self] in
+            self?.closeLibraryZones()
         }
-        row.isHighlighted = true
-        menu.popUp(positioning: nil, at: NSPoint(x: row.moreRect.minX, y: row.isFlipped ? row.moreRect.maxY : row.moreRect.minY),
-                   in: row)
-        row.isHighlighted = false
-    }
-
-    @objc private func libraryZoneChosen(_ sender: NSMenuItem) {
-        guard let choice = sender.representedObject as? LibraryZoneChoice else { return }
-        startCompactPlaylist(choice.playlistTitle, result: choice.searchResult, on: choice.zoneIdentifier,
-                             sender: choice.row)
     }
 
     private func loadCompactPlaylists() {
@@ -3964,9 +4216,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
 
     // The arrow keys move the highlight through the list, as in a menu, and
     // Return plays the highlighted playlist (the first one if none is highlighted).
-    // Option-Return opens its ⋯ menu of zones instead.
+    // Option-Return shows its zones instead; Escape or Left goes back.
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         // Escape clears the search first (the field's own behaviour), then closes the menu.
+        if libraryZoneItem != nil,
+           selector == #selector(NSResponder.cancelOperation(_:)) || selector == #selector(NSResponder.moveLeft(_:)) {
+            closeLibraryZones()
+            return true
+        }
         if selector == #selector(NSResponder.cancelOperation(_:)) {
             guard control.stringValue.isEmpty else { return false }
             control.window?.close()
@@ -3988,8 +4245,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             return true
         case #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
             guard let row = items[current ?? 0] as? PlaylistMenuButton else { return false }
-            highlightKeyboardItem(row)
-            showLibraryZoneMenu(for: row)
+            openLibraryZones(for: row)
+            if let first = keyboardPlaylistItems.first(where: { $0 is OutputMenuButton }) {
+                highlightKeyboardItem(first)
+            }
             return true
         default:
             return false
@@ -4002,12 +4261,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         compactPlaylistScrollOffset = sender.enclosingScrollView?.contentView.bounds.origin.y ?? 0
 
         // The zone the menu controls: the one that last started playing, or
-        // the fallback zone. The ⋯ menu picks another.
+        // the fallback zone. Its speaker arrow picks another.
         startCompactPlaylist(playlistTitle, result: sender.searchResult, on: controlledZone?.identifier, sender: sender)
     }
 
     private func startCompactPlaylist(_ playlistTitle: String, result: LibrarySearchResult?,
-                                      on zoneIdentifier: String?, sender: FooterMenuButton?) {
+                                      on zoneIdentifier: String?, sender: FooterMenuButton?,
+                                      completion: (() -> Void)? = nil) {
         guard !isStartingPlayback else { return }
         isStartingPlayback = true
         sender?.isBusy = true
@@ -4037,6 +4297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                 NSSound.beep()
                 return
             }
+            completion?()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
                 self?.pollStatus()
             }
@@ -4247,7 +4508,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         state.showsSkip = showSkipControls
         state.choices = miniPlayerZones().compactMap { zone in
             zone.identifier.map {
-                MiniPlayerZoneChoice(id: $0, name: zone.name, track: zone.track, artist: zone.artist,
+                MiniPlayerZoneChoice(id: $0, name: zone.name, track: zone.track, artist: zone.subtitle,
                                      canReceive: zone.zoneID != nil, isPlaying: zone.isPlayingOrLoading)
             }
         }
@@ -4264,6 +4525,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             state.track = zone.track.isEmpty ? "Not playing" : zone.track
             state.artist = zone.artist
             state.album = zone.album
+            state.subtitle = zone.subtitle
             state.hasVolume = zone.hasVolume && zone.volume != nil
             state.volumeText = zoneVolumeText(zone)
             state.isPlaying = zone.isPlayingOrLoading
@@ -4384,13 +4646,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     }
 
     @MainActor @objc private func openCompactSettings(_ sender: NSButton) {
-        showSetup(on: sender.window?.screen)
+        showSetup(on: sender.window?.screen, besideMenu: sender.window?.frame)
     }
 
     private func rebuildCompactPopoverContent() {
         guard isSystemPanelVisible else { return }
         panelRevision += 1
         refreshNowPlayingIfNeeded()
+    }
+
+    // A change made in Settings beside the open menu: the menu eases to its
+    // new width and each zone's buttons slide to their new places.
+    fileprivate var animatesNextRebuild = false
+
+    private func rebuildCompactPopoverContentAnimated() {
+        guard isSystemPanelVisible else { return }
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            rebuildCompactPopoverContent()
+            return
+        }
+        animatesNextRebuild = true
+        withAnimation(.timingCurve(0.2, 0, 0, 1, duration: menuChangeDuration)) {
+            rebuildCompactPopoverContent()
+        }
     }
 
     // The controls in order, their positions, the volume's and the menu width.
@@ -4512,6 +4790,8 @@ private final class TopAlignedPanelHost: NSView {
 private struct CompactPanelHost: NSViewRepresentable {
     let appDelegate: AppDelegate
     let revision: Int
+    let visibleWidth: CGFloat
+    let visibleBaseHeight: CGFloat
     let visibleHeight: CGFloat
     let visiblePlaylistHeight: CGFloat
 
@@ -4535,8 +4815,7 @@ private struct CompactPanelHost: NSViewRepresentable {
         // the top edge fixed. Left to SwiftUI, the window resizes from its bottom
         // edge and jumps away from the menu bar for a frame, as when the playlist
         // list opens or closes. resizePanel does nothing when the size is unchanged.
-        appDelegate.resizePanel(to: appDelegate.compactPopoverSize().height
-            - fullHeight + height - fullPlaylistHeight + playlistHeight)
+        appDelegate.resizePanel(width: visibleWidth, height: visibleBaseHeight + height + playlistHeight)
         // Keep the outgoing list until the last frame of the closing animation.
         if fullHeight == 0, height > 0, let previous, previous.drawer != nil {
             previous.revealDrawer(height: height)
@@ -4555,34 +4834,102 @@ private struct CompactPanelHost: NSViewRepresentable {
         content.autoresizingMask = []
         content.revealDrawer(height: min(height, fullHeight))
         content.revealPlaylist(height: min(playlistHeight, fullPlaylistHeight))
+        let animates = appDelegate.animatesNextRebuild
+        appDelegate.animatesNextRebuild = false
+        let oldButtons = animates ? previous.map(Self.zoneButtonPositions) ?? [:] : [:]
         previous?.removeFromSuperview()
         host.addSubview(content)
         content.adoptPointer(from: previous)
         context.coordinator.installedRevision = revision
+        if animates, let previous {
+            Self.slideZoneButtons(in: content, from: oldButtons)
+            let hadVolume = Set(previous.zones.filter { !$0.volume.isEmpty }.map(\.identifier))
+            content.fadeInVolumes(of: Set(content.zones.filter {
+                !$0.volume.isEmpty && !hadVolume.contains($0.identifier)
+            }.map(\.identifier)))
+        }
+    }
+}
+
+extension CompactPanelHost {
+    // Where each zone button sits across its row, by zone and action.
+    static func zoneButtonPositions(in container: NSView) -> [String: CGFloat] {
+        var positions: [String: CGFloat] = [:]
+        for view in container.subviews {
+            if let key = slideKey(view) { positions[key] = view.frame.minX }
+        }
+        return positions
+    }
+
+    // Only the zone's own buttons move. Rows, text and divider lines change
+    // in place: fading or moving those through the menu's material flickers.
+    private static func slideKey(_ view: NSView) -> String? {
+        if let button = view as? ZoneControlButton {
+            return "\(button.zoneIdentifier)|\(button.controlAction.rawValue)"
+        }
+        if let button = view as? NSButton, !(button is FooterMenuButton), let identifier = button.identifier?.rawValue {
+            return "transfer|\(identifier)"
+        }
+        return nil
+    }
+
+    // Buttons that were already there slide from where they were; buttons
+    // just turned on fade in where they belong.
+    // They move only across: a setting never moves a button to another row.
+    static func slideZoneButtons(in container: NSView, from oldPositions: [String: CGFloat]) {
+        // The layers move, not the frames: the menu may still lay its rows
+        // out after this, and a frame animation would fight that layout.
+        let timing = CAMediaTimingFunction(controlPoints: 0.2, 0, 0, 1)
+        for view in container.subviews {
+            guard let key = slideKey(view) else { continue }
+            view.wantsLayer = true
+            guard let layer = view.layer else { continue }
+            let animation: CABasicAnimation
+            if let oldX = oldPositions[key] {
+                let offset = oldX - view.frame.minX
+                guard abs(offset) > 0.5 else { continue }
+                animation = CABasicAnimation(keyPath: "transform.translation.x")
+                animation.fromValue = offset
+                animation.toValue = 0
+            } else {
+                animation = CABasicAnimation(keyPath: "opacity")
+                animation.fromValue = 0
+                animation.toValue = 1
+            }
+            animation.duration = menuChangeDuration
+            animation.timingFunction = timing
+            layer.add(animation, forKey: "zoneSlide")
+        }
     }
 }
 
 private struct AnimatedPanel: View, Animatable {
     let appDelegate: AppDelegate
     let revision: Int
-    let baseSize: NSSize
+    // The width eases only when a change in Settings asks for it. The
+    // height of the rows changes at once: rows and divider lines do not move.
+    var baseWidth: CGFloat
+    let baseHeight: CGFloat
     var drawerHeight: CGFloat
     var playlistHeight: CGFloat
 
-    var animatableData: AnimatablePair<CGFloat, CGFloat> {
-        get { AnimatablePair(drawerHeight, playlistHeight) }
+    var animatableData: AnimatablePair<CGFloat, AnimatablePair<CGFloat, CGFloat>> {
+        get { AnimatablePair(baseWidth, AnimatablePair(drawerHeight, playlistHeight)) }
         set {
-            drawerHeight = newValue.first
-            playlistHeight = newValue.second
+            baseWidth = newValue.first
+            drawerHeight = newValue.second.first
+            playlistHeight = newValue.second.second
         }
     }
 
     var body: some View {
+        let width = baseWidth.rounded()
+        let base = baseHeight.rounded()
         let height = drawerHeight.rounded()
         let playlist = playlistHeight.rounded()
-        CompactPanelHost(appDelegate: appDelegate, revision: revision,
-                         visibleHeight: height, visiblePlaylistHeight: playlist)
-            .frame(width: baseSize.width, height: baseSize.height + height + playlist, alignment: .top)
+        CompactPanelHost(appDelegate: appDelegate, revision: revision, visibleWidth: width,
+                         visibleBaseHeight: base, visibleHeight: height, visiblePlaylistHeight: playlist)
+            .frame(width: width, height: base + height + playlist, alignment: .top)
             .transaction { $0.animation = nil }
     }
 }
@@ -4597,7 +4944,7 @@ private struct RoonMenuContent: View {
         let playlist = appDelegate.playlistAreaHeight
         let base = NSSize(width: size.width, height: size.height - height - playlist)
         AnimatedPanel(appDelegate: appDelegate, revision: appDelegate.panelRevision,
-                      baseSize: base, drawerHeight: height, playlistHeight: playlist)
+                      baseWidth: base.width, baseHeight: base.height, drawerHeight: height, playlistHeight: playlist)
             .animation(reduceMotion ? nil : .timingCurve(0.4, 0, 0.2, 1, duration: 0.32), value: height)
             .animation(reduceMotion ? nil : .timingCurve(0.2, 0, 0, 1, duration: 0.22), value: playlist)
             .onAppear { appDelegate.systemPanelDidAppear() }
