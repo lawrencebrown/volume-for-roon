@@ -14,6 +14,14 @@ Volume for Roon is an independent app and is not affiliated with or endorsed by 
 2. Open the app. A setup window finds Roon, asks you to enable the extension in Roon (**Settings → Extensions**) and to choose a zone. Allow local network access when macOS asks.
 3. Click **R** in the menu bar. Turn on **Open at login** in Settings if you want it to start when you sign in.
 
+If you use [Homebrew](https://brew.sh), you can install it with a cask that Bart Verhoeven maintains in [his tap](https://github.com/Nepherte/homebrew-roon):
+
+```bash
+brew install --cask nepherte/roon/volume-for-roon
+```
+
+The app then updates itself as usual.
+
 ## Updates
 
 From version 1.7.0 the app checks for new versions once a day. When one is ready, a dot appears on **R** and the menu shows **View Update…**. Choose it to read what's new, then install; the app restarts with your Roon pairing and settings kept. Nothing opens on its own. Check now or turn checking off in **Settings → Updates**.
