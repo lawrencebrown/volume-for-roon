@@ -8,8 +8,6 @@ struct RoonZoneSnapshot {
     let hasVolume: Bool
     let volume: Double?
     let volumeType: String?
-    let volumeMinimum: Double?
-    let volumeMaximum: Double?
     let volumeStep: Double?
     let isMuted: Bool
     let canPrevious: Bool
@@ -36,8 +34,6 @@ struct RoonZoneSnapshot {
         hasVolume = value["has_volume"] as? Bool ?? value["volume"] != nil
         volume = Self.double(value["volume"])
         volumeType = value["volume_type"] as? String
-        volumeMinimum = Self.double(value["volume_min"])
-        volumeMaximum = Self.double(value["volume_max"])
         volumeStep = Self.double(value["volume_step"])
         isMuted = value["is_muted"] as? Bool ?? false
         canPrevious = value["is_previous_allowed"] as? Bool ?? false

@@ -298,7 +298,7 @@ struct CompactZoneDisplay {
     let volume: String
     let artwork: NSImage?
     let controlCount: Int
-    // dB readings are wider than "100%"; reserving room for them keeps plus
+    // dB readings are wider than "100"; reserving room for them keeps plus
     // and the controls after it still while the volume changes.
     var volumeIsDecibels = false
 
@@ -306,10 +306,10 @@ struct CompactZoneDisplay {
         ceil((volume as NSString).size(withAttributes: [.font: PlaybackGrid.volumeFont]).width)
     }
 
-    // The percentage sits between minus and plus. Its slot is at least as wide
-    // as "100%", so plus stays put while the volume changes.
+    // The volume sits between minus and plus. Its slot is at least as wide
+    // as "100", so plus stays put while the volume changes.
     private static let volumePadding: CGFloat = 6
-    private static let minimumVolumeSlot = ceil(("100%" as NSString).size(withAttributes: [.font: PlaybackGrid.volumeFont]).width)
+    private static let minimumVolumeSlot = ceil(("100" as NSString).size(withAttributes: [.font: PlaybackGrid.volumeFont]).width)
     private static let minimumDecibelSlot = ceil(("-88.5 dB" as NSString).size(withAttributes: [.font: PlaybackGrid.volumeFont]).width)
 
     private var volumeSlot: CGFloat {
@@ -1459,7 +1459,7 @@ final class MenuPopoverContainerView: NSView {
 }
 
 // What VoiceOver reads for a zone row, whose text is drawn rather than made of
-// views: "Kitchen: Pink Moon by Nick Drake, volume 42%". It reads the
+// views: "Kitchen: Pink Moon by Nick Drake, volume 42". It reads the
 // container's current zones, so it stays right as the menu updates in place.
 final class ZoneSummaryAccessibilityView: NSView {
     weak var container: MenuPopoverContainerView?
@@ -2311,6 +2311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     var availableZones: [RoonZoneSnapshot] = []
     var compactZoneOrder: [String] = []
     var compactPendingStatuses: [String: CompactPendingStatus] = [:]
+    var songLinkNotices: [String: SongLinkNotice] = [:]
     var compactPlaylists: [String] = []
     var isLoadingCompactPlaylists = false
     var compactPlaylistLoadFailed = false
@@ -2365,7 +2366,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     var roonMenuNotice: MenuNotice?
     var noticeHeight: CGFloat = 0
     var hasHandledFirstStatus = false
-    var isRoonReady = false
+    var isRoonReady = false {
+        didSet { if oldValue, !isRoonReady { roonLostAt = Date() } }
+    }
+    // When Roon was last lost, or when the app opened.
+    private var roonLostAt = Date()
     var isMenuBarBadged = false
     var simulatorWindows: JourneySimulatorWindows?
     var miniPlayer: MiniPlayerWindowController?
@@ -2382,6 +2387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     var miniPlayerQueueFetchedAt: [String: Date] = [:]
     var fetchingMiniPlayerQueues: Set<String> = []
     var miniPlayerQueueIsCut: [String: Bool] = [:]
+    var miniPlayerQueueSeconds: [String: Int] = [:]
     var miniPlayerZoneID = UserDefaults.standard.string(forKey: miniPlayerZoneIDKey)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -2521,7 +2527,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
     // Check every 3 seconds while someone is looking: the menu, setup or
     // Settings is open, or something is in progress. Otherwise every 15
     // seconds, which is enough for the menu bar badge and saves power.
+    // Roon usually connects a few seconds after the app opens, so look every
+    // second for it, but only for a minute: it may simply be turned off.
     @MainActor private var desiredPollInterval: TimeInterval {
+        if !isRoonReady, SetupGuide.isCompleted, Date().timeIntervalSince(roonLostAt) < 60 { return 1 }
         let isBusy = isSystemPanelVisible
             // The mini player when it can be seen and its zone is playing;
             // paused or covered, nothing on it changes on its own.
@@ -2847,12 +2856,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
 
     private func zoneVolumeText(_ zone: RoonZoneSnapshot) -> String {
         guard let value = zone.volume else { return "" }
-        return formattedRoonVolume(
-            value,
-            type: zone.volumeType,
-            minimum: zone.volumeMinimum,
-            maximum: zone.volumeMaximum
-        )
+        return formattedRoonVolume(value, type: zone.volumeType)
     }
 
     private func updateCompactPopoverVolume() {
@@ -3334,6 +3338,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         guard let zone = availableZonesByID[identifier] else { return }
         let menu = NSMenu()
         menu.autoenablesItems = false
+        let link = NSMenuItem(title: "Copy Song Link", action: #selector(zoneMenuCopyLink(_:)), keyEquivalent: "")
+        link.target = self
+        link.representedObject = identifier
+        link.isEnabled = SongLinkQuery(zone) != nil
+        link.toolTip = "Copies a MusicLink address that opens this song in TIDAL, Qobuz, Spotify, Apple Music and more."
+        menu.addItem(link)
+        menu.addItem(.separator())
         let hide = NSMenuItem(title: "Hide Until It Plays", action: #selector(zoneMenuHide(_:)), keyEquivalent: "")
         hide.target = self
         hide.representedObject = identifier
@@ -3362,6 +3373,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         settings.target = self
         menu.addItem(settings)
         NSMenu.popUpContextMenu(menu, with: event, for: view)
+    }
+
+    @objc private func zoneMenuCopyLink(_ sender: NSMenuItem) {
+        guard let identifier = sender.representedObject as? String else { return }
+        copySongLink(for: identifier)
+    }
+
+    // Looks up the song a zone is playing and copies a link to it.
+    // The menu's row and the mini player say how it went for two seconds.
+    private func copySongLink(for identifier: String) {
+        guard songLinkNotices[identifier] != .looking,
+              let query = availableZonesByID[identifier].flatMap({ SongLinkQuery($0) }) else { return }
+        showSongLinkNotice(.looking, for: identifier)
+        Task { @MainActor in
+            let notice: SongLinkNotice
+            switch await SongLinkFinder.find(query) {
+            case .found(let link):
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(link.absoluteString, forType: .string)
+                notice = .copied
+            case .notFound: notice = .notFound
+            case .failed: notice = .failed
+            }
+            showSongLinkNotice(notice, for: identifier)
+            NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [
+                .announcement: notice.text, .priority: NSAccessibilityPriorityLevel.high.rawValue,
+            ])
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            // Unless another copy has begun meanwhile.
+            if songLinkNotices[identifier] == notice { showSongLinkNotice(nil, for: identifier) }
+        }
+    }
+
+    private func showSongLinkNotice(_ notice: SongLinkNotice?, for identifier: String) {
+        songLinkNotices[identifier] = notice
+        updateCompactPendingDisplay()
+        miniPlayer?.model.linkNotices = songLinkNotices
     }
 
     @objc private func zoneMenuHide(_ sender: NSMenuItem) {
@@ -3552,8 +3600,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             volumeIsDecibels: zone.volumeType == "db",
             pendingText: compactPendingStatuses[identifier].map {
                 $0.isFailed ? "Could not pause" : "Pausing" + String(repeating: ".", count: $0.dotCount)
-            },
-            pendingAlpha: compactPendingStatuses[identifier]?.alpha ?? 0,
+            } ?? songLinkNotices[identifier]?.text,
+            pendingAlpha: compactPendingStatuses[identifier]?.alpha ?? 1,
             canHide: ZoneVisibility.offersHoverHide(zone, after: hoverHideDelay),
             canHideUntilPlayed: ZoneVisibility.canHideUntilPlayed(zone),
             showRule: zoneVisibility.rule(for: identifier)
@@ -4405,6 +4453,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             controller.model.onAction = { [weak self] action in self?.miniPlayerAction(action) }
             controller.model.onChooseZone = { [weak self] identifier in self?.chooseMiniPlayerZone(identifier) }
             controller.model.onTransfer = { [weak self] target in self?.miniPlayerTransfer(to: target) }
+            controller.model.onCopyLink = { [weak self] identifier in self?.copySongLink(for: identifier) }
+            controller.model.linkNotices = songLinkNotices
             controller.model.onClose = { [weak self] in
                 self?.hideMiniPlayer()
                 self?.rebuildCompactPopoverContent()
@@ -4532,6 +4582,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
             state.isMuted = zone.isMuted
             state.canPrevious = zone.canPrevious
             state.canNext = zone.canNext
+            state.canCopyLink = SongLinkQuery(zone) != nil
             if let imageKey = zone.imageKey, !imageKey.isEmpty {
                 artwork = imageKey == miniPlayerArtworkKey
                     ? miniPlayerArtwork ?? zoneArtworkImages[identifier]
@@ -4605,12 +4656,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
                     guard let id = (item["id"] as? NSNumber)?.intValue else { return nil }
                     return MiniPlayerQueueItem(id: id, track: item["track"] as? String ?? "",
                                                artist: item["artist"] as? String ?? "",
-                                               length: (item["length"] as? NSNumber)?.intValue)
+                                               length: (item["length"] as? NSNumber)?.intValue,
+                                               work: item["work"] as? String)
                 }
                 // Roon's queue starts with the track that is playing.
                 if let first = queue.first, first.track == zone.track { queue.removeFirst() }
                 self.miniPlayerQueues[identifier] = queue
                 self.miniPlayerQueueIsCut[identifier] = (response?["truncated"] as? Bool) == true
+                self.miniPlayerQueueSeconds[identifier] = (response?["seconds"] as? NSNumber)?.intValue
             }
             self.publishMiniPlayerQueue()
         }
@@ -4629,6 +4682,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSSe
         if model.isLoadingQueue != isLoading { model.isLoadingQueue = isLoading }
         if model.queueFailed != failed { model.queueFailed = failed }
         if model.queueIsCut != isCut { model.queueIsCut = isCut }
+        let seconds = miniPlayerQueueSeconds[identifier]
+        if model.queueSeconds != seconds { model.queueSeconds = seconds }
     }
 
     // Only for the zone the list belongs to: a click on a list fading out

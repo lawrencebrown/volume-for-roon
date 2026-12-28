@@ -13,6 +13,8 @@ echo "==> Swift models"
 swiftc \
   "$DIR/app/VolumeDisplay.swift" \
   "$DIR/app/RoonModels.swift" \
+  "$DIR/app/SongLink.swift" \
+  "$DIR/app/test/SongLinkTests.swift" \
   "$DIR/app/test/VolumeDisplayTests.swift" \
   "$DIR/app/test/ZoneVisibilityTests.swift" \
   -o "$BUILD_DIR/VolumeDisplayTests"
@@ -27,6 +29,7 @@ swiftc \
   "$DIR/app/MiniPlayer.swift" \
   "$DIR/app/RoonModels.swift" \
   "$DIR/app/VolumeDisplay.swift" \
+  "$DIR/app/SongLink.swift" \
   "$DIR/app/Updates.swift" \
   "$DIR/app/Shortcuts.swift" \
   -parse-as-library \

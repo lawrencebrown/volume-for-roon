@@ -2,6 +2,24 @@
 
 When an update is ready, **View Update…** in the menu shows these notes before you install it. Downloads for every version are on the [releases page](https://github.com/lawrencebrown/volume-for-roon/releases).
 
+## 1.8.0
+
+Volume for Roon 1.8.0 adds an experimental way to share the song you're playing, connects to Roon faster, and shows the songs of a composition in Up Next.
+
+**Copy Song Link (experimental)**
+- Copy a link to the song that's playing. It opens a [MusicLink](https://musiclink.one) page with TIDAL, Qobuz, Spotify, Apple Music and more.
+- Hover the artwork in the mini player and click the link button, or right-click a zone in the menu.
+- Mixes, bootlegs and rare releases often aren't found. If a link is wrong or missing, email the song, artist and album to [email@lawrencebrown.eu](mailto:email@lawrencebrown.eu).
+- Copying a link sends the song's title and artist to Apple's music search. MusicLink is an independent service.
+
+**Up Next**
+- When a composition plays, such as a symphony or some soundtracks, Up Next lists its songs. Before, it showed only the composition.
+
+**Menu and mini player**
+- The app connects to Roon within a few seconds of opening, instead of saying "Connecting…" for about 20.
+- The mini player's text and controls line up, and stay in the same place when you resize it between artwork alone and artwork with details.
+- The volume shows as 65 rather than 65%. Zones that use decibels still show dB.
+
 ## 1.7.2
 
 Volume for Roon 1.7.2 makes it easier to play from Library in another zone, shows the artist on radio streams, and sets the transfer button apart. Thanks to everyone on the Roon forum for the reports.

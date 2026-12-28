@@ -4,9 +4,10 @@ import Foundation
 struct VolumeDisplayTests {
     static func main() {
         ZoneVisibilityTests.run()
-        precondition(formattedRoonVolume(30, type: "number", minimum: 0, maximum: 100) == "30%")
-        precondition(formattedRoonVolume(-50.5, type: "db", minimum: -80, maximum: 0) == "-50.5 dB")
-        precondition(formattedRoonVolume(65, type: "number", minimum: 1, maximum: 99) == "65")
+        SongLinkTests.run()
+        precondition(formattedRoonVolume(30, type: "number") == "30")
+        precondition(formattedRoonVolume(-50.5, type: "db") == "-50.5 dB")
+        precondition(formattedRoonVolume(42.5, type: nil) == "42.5")
         let status = RoonStatusSnapshot([
             "ok": true,
             "paired": true,

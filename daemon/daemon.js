@@ -14,6 +14,7 @@ const { decodePathSegment, hasValidToken, isAuthorizedRequest } = require('./lib
 const { numberOrNull, relativeVolumeChange, volumeOutputs, eachOutput } = require('./lib/volume');
 const { plainBrowseText } = require('./lib/browse-text');
 const { searchLibraryIndex } = require('./lib/library-search');
+const { albumSearches, albumTracks, expandPlayingWork, isPlayingWork, sameText, trackPosition } = require('./lib/queue-works');
 const { transferredZoneKeys, zoneKey } = require('./lib/zone-transfers');
 const { normalizedNowPlaying, twoLineTextDiffers } = require('./lib/now-playing');
 
@@ -578,6 +579,7 @@ function readZoneQueue(identifier) {
           id: item.queue_item_id,
           track: item.three_line?.line1 || item.two_line?.line1 || item.one_line?.line1 || '',
           artist: item.three_line?.line2 || item.two_line?.line2 || '',
+          album: item.three_line?.line3 || '',
           image_key: item.image_key || null,
           length: numberOrNull(item.length),
         })));
@@ -586,6 +588,82 @@ function readZoneQueue(identifier) {
       }
     });
   });
+}
+
+// The queue as people see it: a playing work opens into its songs to come.
+async function readUpNext(identifier) {
+  const items = await readZoneQueue(identifier);
+  // Roon sends at most the limit asked for and no total, so a full list may
+  // be longer.
+  const truncated = items.length >= QUEUE_ITEM_LIMIT;
+  const zone = findZone(identifier);
+  const nowPlaying = normalizedNowPlaying(zone?.now_playing);
+  const playing = nowPlaying && {
+    ...nowPlaying,
+    length: numberOrNull(zone.now_playing.length),
+    seek: numberOrNull(zone.now_playing.seek_position),
+  };
+  if (!isPlayingWork(items, playing)) return { items, truncated };
+  const tracks = await workAlbumTracks(playing);
+  // Past the limit, how much of the time left is the work's is unknown.
+  return { ...expandPlayingWork(items, playing, truncated ? null : numberOrNull(zone.queue_time_remaining), tracks), truncated };
+}
+
+// Song lists of albums whose works have played. A failed search is kept for
+// a while too, so it is not repeated at every check.
+const WORK_ALBUM_CACHE_LIMIT = 20;
+const WORK_ALBUM_RETRY_MS = 5 * 60 * 1000;
+const WORK_ALBUM_WAIT_MS = 6000;
+const WORK_ALBUM_SESSION = 'up-next';
+const workAlbums = new Map();
+let workAlbumSearch = Promise.resolve();
+
+function workAlbumTracks(playing) {
+  const key = `${playing.album}|${playing.image_key}`;
+  let entry = workAlbums.get(key);
+  if (!entry || (entry.failedAt && Date.now() - entry.failedAt > WORK_ALBUM_RETRY_MS)) {
+    entry = { failedAt: null };
+    // One at a time: the searches share a browse position.
+    entry.tracks = workAlbumSearch.then(() => findAlbumTracks(playing)).catch(() => null).then(tracks => {
+      if (!tracks) entry.failedAt = Date.now();
+      return tracks;
+    });
+    workAlbumSearch = entry.tracks;
+    workAlbums.delete(key);
+    workAlbums.set(key, entry);
+    while (workAlbums.size > WORK_ALBUM_CACHE_LIMIT) workAlbums.delete(workAlbums.keys().next().value);
+  }
+  // A slow search shows the rest of the work as one row; the next check has it.
+  let timer;
+  const wait = new Promise(resolve => { timer = setTimeout(() => resolve(null), WORK_ALBUM_WAIT_MS); });
+  return Promise.race([entry.tracks, wait]).finally(() => clearTimeout(timer));
+}
+
+// Finds the playing album in Roon's search and reads its songs. Only looks:
+// it opens lists and never runs an action.
+async function findAlbumTracks(playing) {
+  const session = { hierarchy: 'search', multi_session_key: WORK_ALBUM_SESSION };
+  const openList = async item => {
+    const opened = await browseLevel({ ...session, item_key: item.item_key });
+    if (opened.action !== 'list') return [];
+    return loadBrowseItems('search', opened.list?.level, WORK_ALBUM_SESSION);
+  };
+  for (const input of albumSearches(playing.album, playing.artist)) {
+    const found = await openSearch(input, undefined, WORK_ALBUM_SESSION);
+    const category = found.find(item => item.title === 'Albums' && item.item_key);
+    if (!category) continue;
+    // The same title can be several editions; the one with this cover first.
+    const albums = (await openList(category))
+      .filter(item => item.hint === 'list' && sameText(plainBrowseText(item.title), playing.album))
+      .sort((a, b) => (b.image_key === playing.image_key) - (a.image_key === playing.image_key));
+    if (!albums.length) continue;
+    let items = await openList(albums[0]);
+    // A search result opens on a single entry, the album's edition, first.
+    if (items.length === 1 && items[0].hint === 'list') items = await openList(items[0]);
+    const tracks = albumTracks(items);
+    if (trackPosition(tracks, playing.track) >= 0) return tracks;
+  }
+  return null;
 }
 
 function playFromQueueItem(identifier, queueItemId, callback) {
@@ -796,11 +874,12 @@ function playbackTarget(zoneIdentifier) {
   return { zoneOrOutputId: output?.output_id || zone?.zone_id || null, zoneName: zone?.display_name || targetZoneName };
 }
 
-async function openSearch(query, zoneOrOutputId) {
+async function openSearch(query, zoneOrOutputId, sessionKey) {
+  const session = sessionKey ? { multi_session_key: sessionKey } : {};
   // Retry once if Roon answers before the result categories are ready.
   for (let attempt = 0; ; attempt += 1) {
-    await browseLevel({ hierarchy: 'search', input: query, pop_all: true, zone_or_output_id: zoneOrOutputId });
-    const root = await loadBrowsePage('search', 0, 20);
+    await browseLevel({ hierarchy: 'search', input: query, pop_all: true, zone_or_output_id: zoneOrOutputId, ...session });
+    const root = await loadBrowsePage('search', 0, 20, undefined, sessionKey);
     const items = root.items || [];
     if (attempt > 0 || items.some(item => item.hint === 'list')) return items;
     await new Promise(resolve => setTimeout(resolve, 300));
@@ -1241,10 +1320,8 @@ function handleRequest(req, res) {
     const identifier = decodePathSegment(zoneQueueMatch[1]);
     if (identifier === null) return respond(res, 400, { error: 'Invalid zone' });
     if (req.method === 'GET' && zoneQueueMatch[2] === 'queue') {
-      return readZoneQueue(identifier)
-        // Roon sends at most the limit asked for and no total, so a full
-        // list may be longer.
-        .then(items => respond(res, 200, { items, truncated: items.length >= QUEUE_ITEM_LIMIT }))
+      return readUpNext(identifier)
+        .then(upNext => respond(res, 200, upNext))
         .catch(err => respond(res, 503, { error: err.message }));
     }
     if (req.method === 'POST' && zoneQueueMatch[2] === 'play-from-here') {

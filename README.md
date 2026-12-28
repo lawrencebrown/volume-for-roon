@@ -38,6 +38,7 @@ If you can't see **R**, the menu bar may be full, or an app such as Ice or Barte
 
 - **Volume:** − and + change the volume by the step set in Settings. The speaker mutes.
 - **Move the music:** click the arrows beside the controls to list the zones, then choose one. If that zone is playing, choose it again to confirm. Moving the music can replace that zone's queue.
+- **Copy a link to the song:** right-click a zone and choose **Copy Song Link**. The link opens a [MusicLink](https://musiclink.one) page with buttons for TIDAL, Qobuz, Spotify, Apple Music and more. If the song isn't found for certain, nothing is copied.
 - **Library…** lists your playlists. Type to search your artists, albums and tracks. The arrow keys move through the results, Return plays, and Escape clears the search, then closes the menu. A click plays in the zone you're controlling. To play somewhere else, hover a row and click the speaker arrow at its end, or press **Option-Return**, then choose a zone; **Back** returns to the list.
 - **Random Album…** plays an album picked at random from your library. With more than one zone, it lists them so you can choose where.
 - **Keyboard shortcuts:** set shortcuts in Settings for play or pause, previous, next, volume and mute. They work in any app, on the zone where music last started, or else your default zone. After a shortcut pauses a zone, pressing it again resumes that zone.
@@ -54,6 +55,8 @@ Choose **Show Mini Player** in the menu for a small window that stays above your
 - **Large:** artwork the full width, with the details and controls below it.
 - **Up Next:** pull it down further to see the zone's queue. Click a song to play from it.
 
+To copy a link to the song, move the pointer over the mini player and click the link button at the top right of the artwork.
+
 Swipe sideways with two fingers to move between zones, or click the zone's name to choose one. Esc or Command-W closes it. By default it shows on every desktop; turn off **Show on all desktops** in **Settings → Mini Player** to keep it on one.
 
 ## Feedback
@@ -62,7 +65,7 @@ Report bugs and suggest ideas in the [Volume for Roon thread](https://community.
 
 ## Privacy
 
-Volume for Roon has no analytics. It talks to your Roon Server on your local network, and once a day it checks GitHub for a new version. The check sends no personal data; GitHub sees your IP address and the app's version, as with any download. Turn it off in **Settings → Updates**. Searches are run by Roon; with **Include streaming services** on, Roon also sends them to your streaming services.
+Volume for Roon has no analytics. It talks to your Roon Server on your local network, and once a day it checks GitHub for a new version. The check sends no personal data; GitHub sees your IP address and the app's version, as with any download. Turn it off in **Settings → Updates**. Searches are run by Roon; with **Include streaming services** on, Roon also sends them to your streaming services. When you choose **Copy Song Link**, and only then, the app sends the song's title and artist to Apple's public music search to find the link. The link opens a page on musiclink.one, which is not run by this app. The address holds only Apple's number for the song.
 
 The app keeps settings, pairing data and recent track information in `~/Library/Application Support/RoonVolume`, and a log in `~/Library/Logs/roon-volume.log`. Copy Diagnostics may include device and zone names; check it before you share it.
 

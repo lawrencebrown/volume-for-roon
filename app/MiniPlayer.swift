@@ -34,6 +34,30 @@ struct MiniPlayerState: Equatable {
     // Settings → Show previous and next.
     var showsSkip = true
     var choices: [MiniPlayerZoneChoice] = []
+    // There is a song to look up. See SongLinkQuery.
+    var canCopyLink = false
+}
+
+// Where copying a song's link has got to, shown for a moment.
+enum SongLinkNotice: Equatable {
+    case looking, copied, notFound, failed
+
+    var text: String {
+        switch self {
+        case .looking: return "Finding link…"
+        case .copied: return "Link copied"
+        case .notFound: return "No link found"
+        case .failed: return "Can’t get link"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .looking: return "ellipsis.circle.fill"
+        case .copied: return "checkmark.circle.fill"
+        case .notFound, .failed: return "exclamationmark.circle.fill"
+        }
+    }
 }
 
 struct MiniPlayerQueueItem: Identifiable, Equatable {
@@ -41,6 +65,9 @@ struct MiniPlayerQueueItem: Identifiable, Equatable {
     let track: String
     let artist: String
     let length: Int?
+    // The work this song is part of. Roon queues a work as one item, so its
+    // songs cannot be played from the list.
+    var work: String?
 }
 
 enum MiniPlayerAction: String {
@@ -72,6 +99,9 @@ final class MiniPlayerModel: ObservableObject {
     // Which way the last change went, so the text drifts the same way.
     @Published var slideDirection: CGFloat = 1
     var onTransfer: (String) -> Void = { _ in }
+    // Copies a link to the song playing in a zone.
+    var onCopyLink: (String) -> Void = { _ in }
+    @Published var linkNotices: [String: SongLinkNotice] = [:]
     var onClose: () -> Void = {}
     // Up Next, shown when the window is pulled down far enough.
     @Published var queue: [MiniPlayerQueueItem] = []
@@ -80,6 +110,9 @@ final class MiniPlayerModel: ObservableObject {
     @Published var queueZoneID = ""
     // The list was longer than the helper reads, so the count is a minimum.
     @Published var queueIsCut = false
+    // The list's length when the songs do not add up to it: those inside a
+    // work come without their own lengths.
+    @Published var queueSeconds: Int?
     // The list could not be read, rather than being empty.
     @Published var queueFailed = false
     var onQueueVisibilityChange: (Bool) -> Void = { _ in }
@@ -143,8 +176,8 @@ enum MiniPlayerLayout {
     // Under edge-to-edge artwork: a gap, the details and a margin.
     static let detailsBlock: CGFloat = detailsGap + detailsHeight + margin
     // Wide enough for the controls over the artwork: minus, volume, plus,
-    // speaker, previous, play, next and transfer come to about 220 points,
-    // plus 12 on each side.
+    // speaker, previous, play, next and transfer come to about 213 points,
+    // plus the margin on each side.
     static let minimumArtwork: CGFloat = 250
     static let minimumQueueHeight: CGFloat = 140
     // Up Next grows to six and a half songs and no further, the half
@@ -659,10 +692,14 @@ private struct MiniPlayerView: View {
                     VStack(spacing: 0) {
                         artwork(width: width, height: max(artHeight, 0), cornerRadius: 0)
                             .overlay(alignment: .bottom) { dotsPill(compact: false).padding(.bottom, 10) }
+                            .overlay(alignment: .topTrailing) { linkButton(showsText: true) }
                         details(isStacked: true)
-                            .frame(height: MiniPlayerLayout.detailsHeight)
+                            // Held to the left margin. At the narrowest width a
+                            // long volume can make the controls wider than this;
+                            // centred, they would push the text left of Up Next.
+                            .frame(width: max(0, width - 2 * margin), height: MiniPlayerLayout.detailsHeight,
+                                   alignment: .leading)
                             .padding(.top, MiniPlayerLayout.detailsGap)
-                            .padding(.horizontal, margin)
                         if mode == .queue {
                             // Whatever height is left, from nothing upwards.
                             upNext
@@ -705,6 +742,7 @@ private struct MiniPlayerView: View {
         return HStack(alignment: .center, spacing: 12) {
             artwork(width: height, height: height, cornerRadius: 0)
                 .overlay(alignment: .bottom) { dotsPill(compact: true).padding(.bottom, 6) }
+                .overlay(alignment: .topTrailing) { linkButton(showsText: false) }
                 .layoutPriority(1)
             details(isStacked: false)
                 .frame(height: 72)
@@ -727,16 +765,20 @@ private struct MiniPlayerView: View {
                     .frame(height: min(height, 150))
                 VStack(alignment: .leading, spacing: 0) {
                     info(showsAlbum: false, onArtwork: true)
-                    controls(onArtwork: true)
+                    controls(onArtwork: true, fillsWidth: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, 10)
                 }
-                .padding(12)
+                // Placed as in the details layout, so the controls keep their
+                // distance from the window's edges when it changes to that.
+                .frame(width: max(0, width - 2 * MiniPlayerLayout.margin), alignment: .leading)
+                .padding(.bottom, MiniPlayerLayout.margin)
             }
             .frame(width: width)
             .opacity(isHovering ? 1 : 0)
         }
         .frame(width: width, height: height)
+        .overlay(alignment: .topTrailing) { linkButton(showsText: true) }
     }
 
     // Beside the artwork: zone, track and artist, with the controls below them.
@@ -745,7 +787,7 @@ private struct MiniPlayerView: View {
         VStack(alignment: .leading, spacing: 0) {
             info(showsAlbum: isStacked, onArtwork: false)
             Spacer(minLength: 0)
-            controls(onArtwork: false)
+            controls(onArtwork: false, fillsWidth: isStacked)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -766,7 +808,7 @@ private struct MiniPlayerView: View {
                 // A long name, such as a group of zones, ends in an ellipsis.
                 .frame(maxWidth: .infinity, alignment: .leading)
                 // A borderless button keeps a small inset; line the name up with the track.
-                .padding(.leading, -3)
+                .padding(.leading, -2)
                 .frame(height: 14)
             Text(state.track)
                 .font(.system(size: 12, weight: .semibold))
@@ -848,7 +890,7 @@ private struct MiniPlayerView: View {
         // Past what the helper reads, the length of the rest is unknown.
         if model.queueIsCut { return "\(count)+ songs" }
         let songs = count == 1 ? "1 song" : "\(count) songs"
-        let seconds = model.queue.compactMap(\.length).reduce(0, +)
+        let seconds = model.queueSeconds ?? model.queue.compactMap(\.length).reduce(0, +)
         guard seconds > 0 else { return songs }
         let formatter = DateComponentsFormatter()
         formatter.allowedUnits = seconds >= 3600 ? [.hour, .minute] : [.minute]
@@ -1012,9 +1054,15 @@ private struct MiniPlayerView: View {
 
     // The menu's order and spacing: minus, volume, plus, speaker, then
     // previous, play or pause and next, and the menu's transfer arrows last.
-    private func controls(onArtwork: Bool) -> some View {
+    // With `fillsWidth` the arrows sit at the right, over the divider's end.
+    private func controls(onArtwork: Bool, fillsWidth: Bool = false) -> some View {
         let state = model.state
-        return HStack(spacing: 9) {
+        // A volume in decibels is wider, so the rest sits closer to fit.
+        let gap: CGFloat = state.volumeText.hasSuffix("dB") ? 7 : 9
+        // At the narrowest width this puts the bar midway between next and
+        // the arrows; in a wider window the bar stays with the arrows.
+        let barGap = fillsWidth && gap == 9 ? 14 : gap
+        return HStack(spacing: gap) {
             if state.hasVolume {
                 HStack(spacing: 0) {
                     control(.down, nil, "Volume Down", enabled: true, onArtwork: onArtwork)
@@ -1039,18 +1087,24 @@ private struct MiniPlayerView: View {
                 control(.next, Self.symbol("forward.fill"), "Next Track", enabled: state.canNext, onArtwork: onArtwork)
             }
             // A thin bar sets the transfer arrows apart, as in the menu.
-            Rectangle()
-                .fill(onArtwork ? Color.white.opacity(0.35) : Color(nsColor: .labelColor).opacity(0.18))
-                .frame(width: 1, height: 12)
-                .accessibilityHidden(true)
-            TransferMenuButton(state: state, onArtwork: onArtwork, onTransfer: model.onTransfer)
-                .frame(width: 18, height: 18)
+            HStack(spacing: 0) {
+                if fillsWidth { Spacer(minLength: 0) }
+                Rectangle()
+                    .fill(onArtwork ? Color.white.opacity(0.35) : Color(nsColor: .labelColor).opacity(0.18))
+                    .frame(width: 1, height: 12)
+                    .accessibilityHidden(true)
+                    .padding(.trailing, barGap)
+                TransferMenuButton(state: state, onArtwork: onArtwork, onTransfer: model.onTransfer)
+                    .frame(width: 18, height: 18)
+                    // The arrows are drawn 3 points inside their button.
+                    .padding(.trailing, fillsWidth ? -3 : 0)
+            }
         }
         .frame(height: 18)
     }
 
     private var volumeSlotWidth: CGFloat {
-        ceil(("100%" as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width)
+        ceil(("100" as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width)
     }
 
     private static func symbol(_ name: String, size: CGFloat = 9.5) -> NSImage? {
@@ -1068,6 +1122,42 @@ private struct MiniPlayerView: View {
             model.onAction(action)
         }
         .frame(width: 18, height: 18)
+    }
+
+    // Opposite the close button, and drawn like it. It says what happened
+    // for a moment, even once the pointer has left; the small artwork of the
+    // strip has room only for the symbol.
+    private func linkButton(showsText: Bool) -> some View {
+        let zone = model.state.zoneID
+        let notice = model.linkNotices[zone]
+        return Button {
+            model.onCopyLink(zone)
+        } label: {
+            HStack(spacing: 4) {
+                if showsText, let notice {
+                    Text(notice.text)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7)
+                        .frame(height: 16)
+                        .background(Capsule().fill(Color.black.opacity(0.45)))
+                        .transition(.opacity)
+                }
+                Image(systemName: notice?.symbol ?? "link.circle.fill")
+                    .font(.system(size: 14))
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.white, Color.black.opacity(0.45))
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(notice == .looking)
+        .padding(6)
+        .opacity(notice != nil || (isHovering && model.state.canCopyLink) ? 1 : 0)
+        .allowsHitTesting(model.state.canCopyLink)
+        .accessibilityHidden(!model.state.canCopyLink)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: notice)
+        .help(notice?.text ?? "Copy Song Link")
+        .accessibilityLabel(notice?.text ?? "Copy Song Link")
     }
 
     private var closeButton: some View {
@@ -1316,10 +1406,19 @@ private struct QueueRow: View {
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { isHovering = $0 }
-        .help("Play from here")
-        .accessibilityLabel("Play from \(item.track.isEmpty ? "unknown track" : item.track)\(item.artist.isEmpty ? "" : " by \(item.artist)")")
+        .buttonStyle(QueueRowStyle())
+        .disabled(item.work != nil)
+        .onHover { isHovering = $0 && item.work == nil }
+        .help(item.work.map { "Part of \($0), which Roon plays as one" } ?? "Play from here")
+        .accessibilityLabel("\(item.work == nil ? "Play from " : "")\(item.track.isEmpty ? "unknown track" : item.track)\(item.artist.isEmpty ? "" : " by \(item.artist)")")
+    }
+}
+
+// Plain, and without the dimming a plain button gets when it is disabled:
+// a song inside a work reads like any other.
+private struct QueueRowStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.7 : 1)
     }
 }
 
